@@ -8,48 +8,12 @@ but the public API (`add_crowd_agent!`, `get_crowd_agent`, etc.) remains identic
 Design ref: §5.1 (Shared ECS World Layout)
 """
 
-# ── ZoneState (must be defined before SimWorld) ───────────────────────────────
-
-"""
-    ZoneState
-
-Mutable runtime state for a single zone (DES logical process).
-
-# Fields
-- `queue_length::Int`: current number of entities waiting in queue
-- `busy_servers::Int`: number of servers currently processing
-- `capacity::Int`: maximum entities in system (queue + in-service)
-- `num_servers::Int`: total number of parallel servers
-- `last_event_time::Float64`: time of last event (for time-average stats)
-- `queue::Vector{UInt64}`: ordered FIFO list of entity IDs waiting.
-  `push!` is O(1) amortized; `popfirst!` is O(n) (memmove) — but CPU
-  SIMD vectorisation makes this faster than `Deque` at all realistic DES
-  queue depths (benchmarked: 11ns flat from n=5 to n=2000). Switch to
-  `DataStructures.Deque` only if queue depths regularly exceed ~10,000.
-"""
-mutable struct ZoneState
-    queue_length    :: Int
-    busy_servers    :: Int
-    capacity        :: Int
-    num_servers     :: Int
-    last_event_time :: Float64
-    queue           :: Vector{UInt64}   # see docstring re: O(n) popfirst! vs memmove
-end
-
-"""
-    ZoneState(; capacity, num_servers) -> ZoneState
-
-Create a fresh zone state with empty queue and idle servers.
-"""
-ZoneState(; capacity::Int = typemax(Int), num_servers::Int = 1) =
-    ZoneState(0, 0, capacity, num_servers, 0.0, UInt64[])
-
-# ── EntityHandle & Topology / Kinematics Stores (SimViz M-1) ─────────────────
+# ── EntityHandle & Kinematics Stores (defined before ZoneState) ───────────────
 
 """
     EntityHandle(id::Int32, kind::UInt8)
 
-Unboxed 64-bit integer handle for O(1) zero-allocation entity addressing in `SimViz`.
+Unboxed 64-bit integer handle for O(1) zero-allocation entity addressing.
 - `kind = 1`: scene / station / conveyor / resource entity (server, queue, conveyor, source, sink, vehicle)
 - `kind = 2`: flowing item entity (product, customer, pallet)
 - `kind = 3`: container / subgraph entity
@@ -91,6 +55,90 @@ end
     return clamp(kinematics_distance(k, t) / max(0.001, k.path_length), 0.0, 1.0)
 end
 
+# ── ZoneState (must be defined before SimWorld) ───────────────────────────────
+
+"""
+    ZoneState
+
+Mutable runtime state for a single zone (DES logical process).
+
+# Fields
+- `queue_length::Int`: current number of entities waiting in queue
+- `busy_servers::Int`: number of servers currently processing
+- `capacity::Int`: maximum entities in system (queue + in-service)
+- `num_servers::Int`: total number of parallel servers
+- `last_event_time::Float64`: time of last event (for time-average stats)
+- `queue::Vector{UInt64}`: pre-sized ordered list of waiting entity IDs.
+- `conveyor_scratch::Vector{Tuple{UInt64, EntityKinematics, Float64}}`: pre-allocated scratch
+  buffer for accumulating and indexing conveyor kinematics updates.
+"""
+mutable struct ZoneState
+    queue_length            :: Int
+    busy_servers            :: Int
+    capacity                :: Int
+    num_servers             :: Int
+    last_event_time         :: Float64
+    queue                   :: Vector{UInt64}   # pre-sized for steady-state zero-alloc ops
+    # Phase 2B cached hot zone properties & runtime slots
+    is_conveyor             :: Bool
+    conveyor_mode           :: Symbol
+    process_mode            :: Symbol
+    intake_mode             :: Symbol
+    path_length             :: Float64
+    nominal_speed           :: Float64
+    conveyor_pitch          :: Float64
+    conveyor_gap            :: Float64
+    conveyor_index_interval :: Float64
+    infeed_held             :: Bool
+    index_pulse_active      :: Bool
+    feeder_retry_at         :: Float64
+    accum_check_at          :: Float64
+    has_custom_kinematics   :: Bool
+    service_kind            :: UInt8
+    service_param1          :: Float64
+    service_param2          :: Int
+    arrival_kind            :: UInt8
+    arrival_rate_inv        :: Float64
+    routing_kind            :: UInt8
+    fixed_route_to          :: Int
+    cached_config           :: Any
+    pending_arrivals        :: Set{UInt64}
+    parked                  :: Vector{UInt64}
+    feeder_wait             :: Vector{EntityArrival}
+    wire_delays             :: Dict{Int, Float64}
+    single_wire_to          :: Int
+    single_wire_delay       :: Float64
+    single_wire_delay_ps    :: Int64
+    conveyor_scratch        :: Vector{Tuple{UInt64, EntityKinematics, Float64}}
+    nominal_servers         :: Int
+    is_paused               :: Bool
+    paused_at               :: Float64
+    in_service              :: Vector{Tuple{UInt64, Float64, UInt64}}
+    preempted               :: Vector{Tuple{UInt64, Float64}}
+end
+
+ZoneState(ql::Int, bs::Int, cap::Int, ns::Int, let_t::Float64, q::Vector{UInt64}) =
+    ZoneState(
+        ql, bs, cap, ns, let_t, q,
+        false, :free_flow, :standard, :slot_order, 5.0, 1.5, 0.5, 0.0, 1.0,
+        false, false, -1.0, -1.0, false,
+        0x00, 0.0, 0, 0x00, 0.0, 0x00, 0, nothing,
+        Set{UInt64}(), UInt64[], EntityArrival[],
+        Dict{Int, Float64}(), 0, 0.0, Int64(0),
+        Tuple{UInt64, EntityKinematics, Float64}[],
+        ns, false, -1.0,
+        Tuple{UInt64, Float64, UInt64}[],
+        Tuple{UInt64, Float64}[],
+    )
+
+"""
+    ZoneState(; capacity, num_servers) -> ZoneState
+
+Create a fresh zone state with empty pre-sized queue and idle servers.
+"""
+ZoneState(; capacity::Int = typemax(Int), num_servers::Int = 1) =
+    ZoneState(0, 0, capacity, num_servers, 0.0, sizehint!(UInt64[], 64))
+
 """
     PortDescriptor
 
@@ -119,7 +167,7 @@ end
 """
     PortDirectory
 
-Pre-indexed topology and port-connection lookup tables for O(1) `SimViz` queries.
+Pre-indexed topology and port-connection lookup tables for O(1) scripting and runtime queries.
 """
 mutable struct PortDirectory
     name_to_handle      :: Dict{String, EntityHandle}
@@ -170,27 +218,337 @@ UserTelemetryStore() = UserTelemetryStore(
     Tuple{Float64, String, String}[],
 )
 
+# ── DirectEntityTable (O(1) L2-resident slot map with overflow Dict fallback) ──
+
+const _ENTITY_SLOT_BITS = 12
+const _ENTITY_SLOT_SIZE = 1 << _ENTITY_SLOT_BITS
+const _ENTITY_SLOT_MASK = UInt64(_ENTITY_SLOT_SIZE - 1)
+
+struct _EntityTableMissing end
+const _ENTITY_TABLE_MISSING = _EntityTableMissing()
+
+@inline function _entity_slot_index(uid::UInt64)::Int
+    mixed = (uid & UInt64(0x000FFFFF)) ⊻ ((uid >> 20) * UInt64(257))
+    return Int(mixed & _ENTITY_SLOT_MASK) + 1
+end
+
+"""
+    DirectEntityTable{V} <: AbstractDict{UInt64, V}
+
+Contiguous direct-mapped entity table indexed by a mixed 12-bit slot (`4096` slots,
+fitting inside L2 cache) with a secondary `overflow::Dict{UInt64, V}` for hash collisions
+or concurrent populations above 4096. Eliminates `Dict` hashing on the `des_agents` and
+`entry_times` hot paths.
+"""
+mutable struct DirectEntityTable{V} <: AbstractDict{UInt64, V}
+    keys     :: Vector{UInt64}
+    vals     :: Vector{V}
+    count    :: Int
+    min_slot :: Int
+    max_slot :: Int
+    overflow :: Dict{UInt64, V}
+end
+
+function DirectEntityTable{V}() where {V}
+    return DirectEntityTable{V}(
+        zeros(UInt64, _ENTITY_SLOT_SIZE),
+        Vector{V}(undef, _ENTITY_SLOT_SIZE),
+        0,
+        _ENTITY_SLOT_SIZE + 1,
+        0,
+        Dict{UInt64, V}(),
+    )
+end
+
+@inline Base.length(t::DirectEntityTable)::Int  = t.count
+@inline Base.isempty(t::DirectEntityTable)::Bool = (t.count == 0)
+
+function Base.empty!(t::DirectEntityTable)
+    if t.count > 0
+        if t.min_slot <= t.max_slot
+            fill!(view(t.keys, t.min_slot:t.max_slot), UInt64(0))
+        end
+        !isempty(t.overflow) && empty!(t.overflow)
+        t.count = 0
+        t.min_slot = _ENTITY_SLOT_SIZE + 1
+        t.max_slot = 0
+    end
+    return t
+end
+
+Base.empty(::DirectEntityTable{V}, ::Type{K}=UInt64, ::Type{W}=V) where {V,K,W} =
+    K === UInt64 ? DirectEntityTable{W}() : Dict{K, W}()
+
+@inline function Base.haskey(t::DirectEntityTable, uid::UInt64)::Bool
+    uid == UInt64(0) && return haskey(t.overflow, uid)
+    slot = _entity_slot_index(uid)
+    @inbounds k = t.keys[slot]
+    k == uid && return true
+    isempty(t.overflow) && return false
+    return haskey(t.overflow, uid)
+end
+@inline Base.haskey(t::DirectEntityTable, k::Integer)::Bool = haskey(t, UInt64(k))
+
+@inline function Base.get(t::DirectEntityTable{V}, uid::UInt64, default) where {V}
+    uid == UInt64(0) && return get(t.overflow, uid, default)
+    slot = _entity_slot_index(uid)
+    @inbounds k = t.keys[slot]
+    if k == uid
+        return @inbounds t.vals[slot]
+    end
+    isempty(t.overflow) && return default
+    return get(t.overflow, uid, default)
+end
+@inline Base.get(t::DirectEntityTable, k::Integer, default) = get(t, UInt64(k), default)
+
+@inline function Base.getindex(t::DirectEntityTable{V}, uid::UInt64)::V where {V}
+    uid == UInt64(0) && return t.overflow[uid]
+    slot = _entity_slot_index(uid)
+    @inbounds k = t.keys[slot]
+    if k == uid
+        return @inbounds t.vals[slot]
+    end
+    !isempty(t.overflow) && haskey(t.overflow, uid) && return t.overflow[uid]
+    throw(KeyError(uid))
+end
+@inline Base.getindex(t::DirectEntityTable, k::Integer) = getindex(t, UInt64(k))
+
+@inline function Base.setindex!(t::DirectEntityTable{V}, val, uid::UInt64) where {V}
+    v = convert(V, val)
+    if uid == UInt64(0)
+        had = haskey(t.overflow, uid)
+        t.overflow[uid] = v
+        !had && (t.count += 1)
+        return t
+    end
+    slot = _entity_slot_index(uid)
+    @inbounds k = t.keys[slot]
+    if k == uid
+        @inbounds t.vals[slot] = v
+        return t
+    elseif k == UInt64(0)
+        if !isempty(t.overflow) && haskey(t.overflow, uid)
+            delete!(t.overflow, uid)
+            t.count -= 1
+        end
+        @inbounds t.keys[slot] = uid
+        @inbounds t.vals[slot] = v
+        t.count += 1
+        slot < t.min_slot && (t.min_slot = slot)
+        slot > t.max_slot && (t.max_slot = slot)
+        return t
+    else
+        had = haskey(t.overflow, uid)
+        t.overflow[uid] = v
+        !had && (t.count += 1)
+        return t
+    end
+end
+@inline Base.setindex!(t::DirectEntityTable, val, k::Integer) = setindex!(t, val, UInt64(k))
+
+function Base.get!(f::Function, t::DirectEntityTable{V}, uid::UInt64) where {V}
+    existing = get(t, uid, _ENTITY_TABLE_MISSING)
+    existing !== _ENTITY_TABLE_MISSING && return existing
+    val = convert(V, f())
+    t[uid] = val
+    return val
+end
+
+function Base.get!(t::DirectEntityTable{V}, uid::UInt64, default) where {V}
+    existing = get(t, uid, _ENTITY_TABLE_MISSING)
+    existing !== _ENTITY_TABLE_MISSING && return existing
+    val = convert(V, default)
+    t[uid] = val
+    return val
+end
+
+@inline function record_first_entry_time!(t::DirectEntityTable{Float64}, uid::UInt64, time_val::Float64)::Bool
+    if uid != UInt64(0)
+        slot = _entity_slot_index(uid)
+        @inbounds k = t.keys[slot]
+        if k == uid
+            return false
+        elseif k == UInt64(0)
+            if !isempty(t.overflow) && haskey(t.overflow, uid)
+                return false
+            end
+            @inbounds t.keys[slot] = uid
+            @inbounds t.vals[slot] = time_val
+            t.count += 1
+            slot < t.min_slot && (t.min_slot = slot)
+            slot > t.max_slot && (t.max_slot = slot)
+            return true
+        end
+    end
+    haskey(t.overflow, uid) && return false
+    t.overflow[uid] = time_val
+    t.count += 1
+    return true
+end
+
+@inline function Base.delete!(t::DirectEntityTable, uid::UInt64)
+    if uid != UInt64(0)
+        slot = _entity_slot_index(uid)
+        @inbounds k = t.keys[slot]
+        if k == uid
+            @inbounds t.keys[slot] = UInt64(0)
+            t.count -= 1
+            if t.count == 0
+                t.min_slot = _ENTITY_SLOT_SIZE + 1
+                t.max_slot = 0
+            end
+            return t
+        end
+    end
+    if !isempty(t.overflow)
+        old_len = length(t.overflow)
+        delete!(t.overflow, uid)
+        if length(t.overflow) < old_len
+            t.count -= 1
+            if t.count == 0
+                t.min_slot = _ENTITY_SLOT_SIZE + 1
+                t.max_slot = 0
+            end
+        end
+    end
+    return t
+end
+@inline Base.delete!(t::DirectEntityTable, k::Integer) = delete!(t, UInt64(k))
+
+@inline function Base.pop!(t::DirectEntityTable{V}, uid::UInt64)::V where {V}
+    res = pop!(t, uid, _ENTITY_TABLE_MISSING)
+    res === _ENTITY_TABLE_MISSING && throw(KeyError(uid))
+    return res::V
+end
+
+@inline function Base.pop!(t::DirectEntityTable{V}, uid::UInt64, default) where {V}
+    if uid != UInt64(0)
+        slot = _entity_slot_index(uid)
+        @inbounds k = t.keys[slot]
+        if k == uid
+            v = @inbounds t.vals[slot]
+            @inbounds t.keys[slot] = UInt64(0)
+            t.count -= 1
+            if t.count == 0
+                t.min_slot = _ENTITY_SLOT_SIZE + 1
+                t.max_slot = 0
+            end
+            return v
+        end
+    end
+    if !isempty(t.overflow)
+        res = pop!(t.overflow, uid, _ENTITY_TABLE_MISSING)
+        if res !== _ENTITY_TABLE_MISSING
+            t.count -= 1
+            if t.count == 0
+                t.min_slot = _ENTITY_SLOT_SIZE + 1
+                t.max_slot = 0
+            end
+            return res::V
+        end
+    end
+    return default
+end
+@inline Base.pop!(t::DirectEntityTable, k::Integer, default) = pop!(t, UInt64(k), default)
+
+@inline function Base.iterate(t::DirectEntityTable{V}) where {V}
+    t.count == 0 && return nothing
+    return iterate(t, t.min_slot)
+end
+
+@inline function Base.iterate(t::DirectEntityTable{V}, idx::Int) where {V}
+    keys = t.keys
+    vals = t.vals
+    max_s = t.max_slot
+    while idx <= max_s
+        k = @inbounds keys[idx]
+        if k != UInt64(0)
+            return ((k => (@inbounds vals[idx])), idx + 1)
+        end
+        idx += 1
+    end
+    isempty(t.overflow) && return nothing
+    res = iterate(t.overflow)
+    res === nothing && return nothing
+    return (res[1], (:ov, res[2]))
+end
+
+@inline function Base.iterate(t::DirectEntityTable{V}, st::Tuple{Symbol, Any}) where {V}
+    res = iterate(t.overflow, st[2])
+    res === nothing && return nothing
+    return (res[1], (:ov, res[2]))
+end
+
 # ── SimWorld ──────────────────────────────────────────────────────────────────
+
+# ── Wave 3: shared resources, shifts & verification records ──────────────────
+
+"""
+    ResourcePool
+
+Named shared capacity pool (non-zone) for `seize_resource!` / `release_resource!` hooks.
+"""
+mutable struct ResourcePool
+    name     :: Symbol
+    capacity :: Int
+    in_use   :: Int
+    holders  :: Dict{UInt64, Int}
+end
+ResourcePool(name::Symbol, capacity::Integer) = ResourcePool(name, Int(capacity), 0, Dict{UInt64, Int}())
+
+"""Active interval `[start_s, end_s)` of a shift schedule (seconds)."""
+struct ShiftWindow
+    start_s :: Float64
+    end_s   :: Float64
+end
+
+"""
+    ShiftSchedule
+
+Repeating (`cycle_length > 0`) or one-shot (`cycle_length <= 0`) set of active windows.
+"""
+struct ShiftSchedule
+    name         :: Symbol
+    cycle_length :: Float64
+    windows      :: Vector{ShiftWindow}
+end
+
+mutable struct VerificationInvariantRecord
+    name         :: Symbol
+    passed       :: Bool
+    pass_count   :: Int
+    fail_count   :: Int
+    last_t       :: Float64
+    last_message :: String
+end
+
+mutable struct VerificationMilestoneRecord
+    name   :: Symbol
+    t      :: Float64
+    value  :: Any
+    passed :: Bool
+    note   :: String
+end
 
 """
     SimWorld
 
 The simulation world — holds all entity state for a single simulation run.
 
-Tier 1 implementation uses `Dict{UInt64, T}` for simplicity and correctness.
-Tier 2 replaces Dict stores with Ark.jl archetypes for cache efficiency while
-keeping the same public API.
+Uses `DirectEntityTable` and dense zone vectors (`zone_states_vec`, `zone_stats_vec`,
+`zone_rngs_vec`, `zone_event_seqs_vec`, `zone_entity_seqs_vec`) for O(1) array-indexed
+hot paths while preserving full `AbstractDict` and `zone_states`/`zone_stats` compatibility.
 """
 mutable struct SimWorld
     _next_entity_id        :: Threads.Atomic{UInt64}
-    des_agents             :: Dict{UInt64, DESAgent}
+    des_agents             :: DirectEntityTable{DESAgent}
     crowd_agents           :: Dict{UInt64, CrowdAgent}
     fluid_particles        :: Dict{UInt64, FluidParticle}
     obstacles              :: Dict{UInt64, CrowdObstacle}
     zone_states            :: Dict{Int, ZoneState}
     stats                  :: SimStats
     zone_stats             :: Dict{Int, SimStats}                      # per-zone stats
-    entry_times            :: Dict{UInt64, Float64}                    # system entry time per entity
+    entry_times            :: DirectEntityTable{Float64}               # system entry time per entity
     join_barriers          :: Dict{UInt64, Tuple{Int,Int,Float64}}     # parent → (total,done,t_entry)
     sub_entity_map         :: Dict{UInt64, UInt64}                     # sub_id → parent_id
     time                   :: Float64
@@ -220,6 +578,36 @@ mutable struct SimWorld
     zone_event_seqs            :: Dict{Int, UInt64}
     zone_entity_seqs           :: Dict{Int, UInt64}
     use_partitioned_entity_ids :: Bool
+    # Phase 2B dense zone lookup vectors
+    zone_states_vec            :: Vector{Union{Nothing, ZoneState}}
+    zone_stats_vec             :: Vector{Union{Nothing, SimStats}}
+    system_zone_stats          :: Union{Nothing, SimStats}
+    prio0_zone_stats           :: Union{Nothing, SimStats}
+    zone_rngs_vec              :: Vector{Union{Nothing, Xoshiro}}
+    zone_event_seqs_vec        :: Vector{UInt64}
+    zone_entity_seqs_vec       :: Vector{UInt64}
+    has_conveyor_zones         :: Bool
+    total_parked_count         :: Int
+    # Sub-Phase 4C: Fluid controls & command queue
+    fluid_commands             :: Vector{FluidCommand}
+    control_network            :: Union{Nothing, ControlNetwork}
+    join_final_zones           :: Dict{UInt64, Int}
+    # Wave 1 (M-07): Held entities, crowd/visual FX command queues, hook diagnostics & live query bridges
+    held_entities              :: Dict{UInt64, Int}
+    crowd_commands             :: Vector{HookCommand}
+    visual_fx_commands         :: Vector{HookCommand}
+    hook_errors                :: Vector{Dict{String, Any}}
+    fluid_query_fn             :: Any
+    crowd_query_fn             :: Any
+    # Wave 3: model-level stores backing :tables/:globals/:random/:resources/:shifts/:verification
+    tables                     :: Dict{String, SimTable}
+    globals                    :: Dict{Symbol, Any}
+    rng_streams                :: Dict{Symbol, Xoshiro}
+    resource_pools             :: Dict{Symbol, ResourcePool}
+    shift_schedules            :: Dict{Symbol, ShiftSchedule}
+    verification_invariants    :: Dict{Symbol, VerificationInvariantRecord}
+    verification_milestones    :: Dict{Symbol, VerificationMilestoneRecord}
+    manifest_queues            :: Dict{Symbol, Vector{Tuple{Float64, Any}}}
 end
 
 """
@@ -230,14 +618,14 @@ Create an empty simulation world with no entities.
 function SimWorld(; seed::Integer = 42, use_zone_rngs::Bool = false, use_partitioned_entity_ids::Bool = false)
     SimWorld(
         Threads.Atomic{UInt64}(0),
-        Dict{UInt64, DESAgent}(),
+        DirectEntityTable{DESAgent}(),
         Dict{UInt64, CrowdAgent}(),
         Dict{UInt64, FluidParticle}(),
         Dict{UInt64, CrowdObstacle}(),
         Dict{Int, ZoneState}(),
         SimStats(),
         Dict{Int, SimStats}(),
-        Dict{UInt64, Float64}(),
+        DirectEntityTable{Float64}(),
         Dict{UInt64, Tuple{Int,Int,Float64}}(),
         Dict{UInt64, UInt64}(),
         0.0,
@@ -267,7 +655,53 @@ function SimWorld(; seed::Integer = 42, use_zone_rngs::Bool = false, use_partiti
         Dict{Int, UInt64}(),
         Dict{Int, UInt64}(),
         use_partitioned_entity_ids,
+        Union{Nothing, ZoneState}[],
+        Union{Nothing, SimStats}[],
+        nothing,
+        nothing,
+        Union{Nothing, Xoshiro}[],
+        UInt64[],
+        UInt64[],
+        false,
+        0,
+        FluidCommand[],
+        nothing,
+        Dict{UInt64, Int}(),
+        Dict{UInt64, Int}(),
+        HookCommand[],
+        HookCommand[],
+        Dict{String, Any}[],
+        nothing,
+        nothing,
+        Dict{String, SimTable}(),
+        Dict{Symbol, Any}(),
+        Dict{Symbol, Xoshiro}(),
+        Dict{Symbol, ResourcePool}(),
+        Dict{Symbol, ShiftSchedule}(),
+        Dict{Symbol, VerificationInvariantRecord}(),
+        Dict{Symbol, VerificationMilestoneRecord}(),
+        Dict{Symbol, Vector{Tuple{Float64, Any}}}(),
     )
+end
+
+@inline function _ensure_zone_vec_capacity!(world::SimWorld, zone_id::Int)
+    zone_id > 0 || return nothing
+    old_len = length(world.zone_states_vec)
+    zone_id <= old_len && return nothing
+    new_len = max(zone_id, max(16, old_len * 2))
+    resize!(world.zone_states_vec, new_len)
+    resize!(world.zone_stats_vec, new_len)
+    resize!(world.zone_rngs_vec, new_len)
+    resize!(world.zone_event_seqs_vec, new_len)
+    resize!(world.zone_entity_seqs_vec, new_len)
+    @inbounds for i in (old_len + 1):new_len
+        world.zone_states_vec[i] = nothing
+        world.zone_stats_vec[i] = nothing
+        world.zone_rngs_vec[i] = nothing
+        world.zone_event_seqs_vec[i] = UInt64(0)
+        world.zone_entity_seqs_vec[i] = UInt64(0)
+    end
+    return nothing
 end
 
 # ── Entity ID & Per-Zone RNG / Sequence Management ────────────────────────────
@@ -281,10 +715,17 @@ partition-local deterministic ID `((zone_id & 0x03FF) << 20) | (seq & 0x000FFFFF
 that fits inside positive `Int32` (`EntityHandle` compatible) and is 100% invariant
 to thread scheduling across SubModels.
 """
-function new_entity_id!(world::SimWorld, zone_id::Int = 0)::UInt64
+@inline function new_entity_id!(world::SimWorld, zone_id::Int = 0)::UInt64
     if world.use_partitioned_entity_ids && zone_id > 0
+        if zone_id <= length(world.zone_entity_seqs_vec)
+            seq = (@inbounds world.zone_entity_seqs_vec[zone_id]) + UInt64(1)
+            @inbounds world.zone_entity_seqs_vec[zone_id] = seq
+            return ((UInt64(zone_id & 0x03FF)) << 20) | (seq & UInt64(0x000FFFFF))
+        end
+        _ensure_zone_vec_capacity!(world, zone_id)
         seq = get(world.zone_entity_seqs, zone_id, UInt64(0)) + UInt64(1)
         world.zone_entity_seqs[zone_id] = seq
+        @inbounds world.zone_entity_seqs_vec[zone_id] = seq
         return ((UInt64(zone_id & 0x03FF)) << 20) | (seq & UInt64(0x000FFFFF))
     end
     return Threads.atomic_add!(world._next_entity_id, UInt64(1)) + UInt64(1)
@@ -303,10 +744,20 @@ function enable_zone_rngs!(world::SimWorld; seed::Integer = world.master_seed, p
     empty!(world.zone_rngs)
     empty!(world.zone_event_seqs)
     empty!(world.zone_entity_seqs)
+    fill!(world.zone_rngs_vec, nothing)
+    fill!(world.zone_event_seqs_vec, UInt64(0))
+    fill!(world.zone_entity_seqs_vec, UInt64(0))
     for zid in keys(world.zone_states)
-        world.zone_rngs[zid] = Xoshiro(hash(world.master_seed, UInt64(zid)))
+        rng = Xoshiro(hash(world.master_seed, UInt64(zid)))
+        world.zone_rngs[zid] = rng
         world.zone_event_seqs[zid] = UInt64(0)
         world.zone_entity_seqs[zid] = UInt64(0)
+        if zid > 0
+            _ensure_zone_vec_capacity!(world, zid)
+            @inbounds world.zone_rngs_vec[zid] = rng
+            @inbounds world.zone_event_seqs_vec[zid] = UInt64(0)
+            @inbounds world.zone_entity_seqs_vec[zid] = UInt64(0)
+        end
     end
     return world
 end
@@ -331,17 +782,33 @@ and `zone_id > 0`, or `fallback_rng` otherwise.
 """
 @inline function get_zone_rng(world::SimWorld, zone_id::Int, fallback_rng::AbstractRNG)::AbstractRNG
     if world.use_zone_rngs && zone_id > 0
-        return get!(world.zone_rngs, zone_id) do
+        if zone_id <= length(world.zone_rngs_vec)
+            r = @inbounds world.zone_rngs_vec[zone_id]
+            r !== nothing && return r
+        end
+        r = get!(world.zone_rngs, zone_id) do
             Xoshiro(hash(world.master_seed, UInt64(zone_id)))
         end
+        _ensure_zone_vec_capacity!(world, zone_id)
+        @inbounds world.zone_rngs_vec[zone_id] = r
+        return r
     end
     return fallback_rng
 end
 
 @inline function get_zone_rng(world::SimWorld, zone_id::Int)::Xoshiro
-    return get!(world.zone_rngs, zone_id) do
+    if zone_id > 0 && zone_id <= length(world.zone_rngs_vec)
+        r = @inbounds world.zone_rngs_vec[zone_id]
+        r !== nothing && return r
+    end
+    r = get!(world.zone_rngs, zone_id) do
         Xoshiro(hash(world.master_seed, UInt64(zone_id)))
     end
+    if zone_id > 0
+        _ensure_zone_vec_capacity!(world, zone_id)
+        @inbounds world.zone_rngs_vec[zone_id] = r
+    end
+    return r
 end
 
 """
@@ -350,8 +817,17 @@ end
 Increment and return the monotonic event sequence counter for `zone_id`.
 """
 @inline function next_zone_event_seq!(world::SimWorld, zone_id::Int)::UInt64
+    if zone_id > 0 && zone_id <= length(world.zone_event_seqs_vec)
+        seq = (@inbounds world.zone_event_seqs_vec[zone_id]) + UInt64(1)
+        @inbounds world.zone_event_seqs_vec[zone_id] = seq
+        return seq
+    end
     seq = get(world.zone_event_seqs, zone_id, UInt64(0)) + UInt64(1)
     world.zone_event_seqs[zone_id] = seq
+    if zone_id > 0
+        _ensure_zone_vec_capacity!(world, zone_id)
+        @inbounds world.zone_event_seqs_vec[zone_id] = seq
+    end
     return seq
 end
 
@@ -462,7 +938,7 @@ end
 """
     get_des_agent(world, id) -> Union{DESAgent, Nothing}
 """
-get_des_agent(world::SimWorld, id::UInt64) = get(world.des_agents, id, nothing)
+@inline get_des_agent(world::SimWorld, id::UInt64) = get(world.des_agents, id, nothing)
 
 """
     get_crowd_agent(world, id) -> Union{CrowdAgent, Nothing}
@@ -491,11 +967,22 @@ Must be called before any events reference this zone.
 function add_zone!(world::SimWorld, zone_id::Int;
                    capacity::Int    = typemax(Int),
                    num_servers::Int = 1)
-    world.zone_states[zone_id] = ZoneState(; capacity, num_servers)
+    z = ZoneState(; capacity, num_servers)
+    world.zone_states[zone_id] = z
+    if zone_id > 0
+        _ensure_zone_vec_capacity!(world, zone_id)
+        @inbounds world.zone_states_vec[zone_id] = z
+    end
     if world.use_zone_rngs && !haskey(world.zone_rngs, zone_id)
-        world.zone_rngs[zone_id] = Xoshiro(hash(world.master_seed, UInt64(zone_id)))
+        rng = Xoshiro(hash(world.master_seed, UInt64(zone_id)))
+        world.zone_rngs[zone_id] = rng
         world.zone_event_seqs[zone_id] = UInt64(0)
         world.zone_entity_seqs[zone_id] = UInt64(0)
+        if zone_id > 0
+            @inbounds world.zone_rngs_vec[zone_id] = rng
+            @inbounds world.zone_event_seqs_vec[zone_id] = UInt64(0)
+            @inbounds world.zone_entity_seqs_vec[zone_id] = UInt64(0)
+        end
     end
     return world
 end
@@ -503,9 +990,72 @@ end
 """
     get_zone(world, zone_id) -> ZoneState
 
-Retrieve mutable zone state. Throws `KeyError` if zone not registered.
+Retrieve mutable zone state via O(1) dense array lookup (`@inbounds`) when `zone_id > 0`.
+Throws `KeyError` if zone not registered.
 """
-get_zone(world::SimWorld, zone_id::Int) = world.zone_states[zone_id]
+@inline function get_zone(world::SimWorld, zone_id::Int)::ZoneState
+    if zone_id > 0 && zone_id <= length(world.zone_states_vec)
+        z = @inbounds world.zone_states_vec[zone_id]
+        z !== nothing && return z
+    end
+    z = world.zone_states[zone_id]
+    if zone_id > 0
+        _ensure_zone_vec_capacity!(world, zone_id)
+        @inbounds world.zone_states_vec[zone_id] = z
+    end
+    return z
+end
+
+"""
+    get_zone_or_nothing(world, zone_id) -> Union{Nothing, ZoneState}
+
+Retrieve mutable zone state or `nothing` without hashing on `zone_id > 0`.
+"""
+@inline function get_zone_or_nothing(world::SimWorld, zone_id::Int)::Union{Nothing, ZoneState}
+    if zone_id > 0 && zone_id <= length(world.zone_states_vec)
+        z = @inbounds world.zone_states_vec[zone_id]
+        z !== nothing && return z
+    end
+    z = get(world.zone_states, zone_id, nothing)
+    if z !== nothing && zone_id > 0
+        _ensure_zone_vec_capacity!(world, zone_id)
+        @inbounds world.zone_states_vec[zone_id] = z
+    end
+    return z
+end
+
+"""
+    get_zone_stats_fast(world, zone_id) -> Union{Nothing, SimStats}
+
+Retrieve per-zone `SimStats` via dense array lookup when `zone_id > 0`.
+"""
+@inline function get_zone_stats_fast(world::SimWorld, zone_id::Int)::Union{Nothing, SimStats}
+    if zone_id > 0 && zone_id <= length(world.zone_stats_vec)
+        s = @inbounds world.zone_stats_vec[zone_id]
+        s !== nothing && return s
+    end
+    isempty(world.zone_stats) && return nothing
+    s = get(world.zone_stats, zone_id, nothing)
+    if s !== nothing && zone_id > 0
+        _ensure_zone_vec_capacity!(world, zone_id)
+        @inbounds world.zone_stats_vec[zone_id] = s
+    end
+    return s
+end
+
+"""
+    get_system_zone_stats_fast(world) -> Union{Nothing, SimStats}
+
+Retrieve system-wide `zone_stats[0]` accumulator without Dict hashing on the hot path.
+"""
+@inline function get_system_zone_stats_fast(world::SimWorld)::Union{Nothing, SimStats}
+    s = world.system_zone_stats
+    s !== nothing && return s
+    isempty(world.zone_stats) && return nothing
+    s = get(world.zone_stats, 0, nothing)
+    s !== nothing && (world.system_zone_stats = s)
+    return s
+end
 
 # ── World summary ──────────────────────────────────────────────────────────────
 
@@ -580,15 +1130,103 @@ function get_zone_attributes(world::SimWorld, zone_id::Int; create::Bool=false):
     end
 end
 
+function _sync_zone_state_attr!(world::SimWorld, zone_id::Int, skey::String, value)
+    z = get_zone_or_nothing(world, zone_id)
+    z === nothing && return nothing
+    if skey == "_is_conveyor"
+        z.is_conveyor = Bool(value)
+        world.has_conveyor_zones |= z.is_conveyor
+    elseif skey == "_conveyor_mode"
+        z.conveyor_mode = value::Symbol
+        world.has_conveyor_zones |= (z.conveyor_mode !== :free_flow)
+    elseif skey == "_process_mode"
+        z.process_mode = value::Symbol
+    elseif skey == "_intake_mode"
+        z.intake_mode = value::Symbol
+    elseif skey == "_path_length"
+        z.path_length = Float64(value)
+    elseif skey == "_nominal_speed"
+        z.nominal_speed = Float64(value)
+    elseif skey == "_conveyor_pitch"
+        z.conveyor_pitch = Float64(value)
+    elseif skey == "_conveyor_gap"
+        z.conveyor_gap = Float64(value)
+    elseif skey == "_conveyor_index_interval"
+        z.conveyor_index_interval = Float64(value)
+    elseif skey == "_infeed_held"
+        z.infeed_held = Bool(value)
+    elseif skey == "_index_pulse_active"
+        z.index_pulse_active = Bool(value)
+    elseif skey == "_feeder_retry_at"
+        z.feeder_retry_at = Float64(value)
+    elseif skey == "_accum_check_at"
+        z.accum_check_at = Float64(value)
+    elseif skey == "_pending_arrivals" && value isa Set{UInt64}
+        z.pending_arrivals = value
+    elseif skey == "_parked" && value isa Vector{UInt64}
+        z.parked = value
+    elseif skey == "_feeder_wait" && value isa Vector{EntityArrival}
+        z.feeder_wait = value
+    elseif startswith(skey, "_wire_delay_to_")
+        dst = tryparse(Int, SubString(skey, 16))
+        if dst !== nothing
+            delay = max(0.0, Float64(value))
+            z.wire_delays[dst] = delay
+            if z.single_wire_to == 0 || z.single_wire_to == dst
+                z.single_wire_to = dst
+                z.single_wire_delay = delay
+                z.single_wire_delay_ps = to_picoseconds(delay)
+            else
+                z.single_wire_to = -1
+            end
+        end
+    end
+    return nothing
+end
+
+function _get_cached_zone_attr(z::ZoneState, skey::String, default)
+    skey == "_is_conveyor" && return z.is_conveyor
+    skey == "_conveyor_mode" && return z.conveyor_mode
+    skey == "_process_mode" && return z.process_mode
+    skey == "_intake_mode" && return z.intake_mode
+    skey == "_path_length" && return z.path_length
+    skey == "_nominal_speed" && return z.nominal_speed
+    skey == "_conveyor_pitch" && return z.conveyor_pitch
+    skey == "_conveyor_gap" && return z.conveyor_gap
+    skey == "_conveyor_index_interval" && return z.conveyor_index_interval
+    skey == "_infeed_held" && return z.infeed_held
+    skey == "_index_pulse_active" && return z.index_pulse_active
+    skey == "_feeder_retry_at" && return z.feeder_retry_at
+    skey == "_accum_check_at" && return z.accum_check_at
+    if skey == "_pending_arrivals"
+        isempty(z.pending_arrivals) && return default
+        return z.pending_arrivals
+    elseif skey == "_parked"
+        isempty(z.parked) && return default
+        return z.parked
+    elseif skey == "_feeder_wait"
+        isempty(z.feeder_wait) && return default
+        return z.feeder_wait
+    end
+    return default
+end
+
 function get_zone_attribute(world::SimWorld, zone_id::Int, key::Union{String, Symbol}, default=nothing)
+    skey = string(key)
     bag = get(world.zone_attributes, zone_id, nothing)
-    bag === nothing && return default
-    return get(bag, string(key), default)
+    if bag !== nothing && haskey(bag, skey)
+        return bag[skey]
+    end
+    z = get_zone_or_nothing(world, zone_id)
+    z !== nothing && return _get_cached_zone_attr(z, skey, default)
+    return default
 end
 
 function set_zone_attribute!(world::SimWorld, zone_id::Int, key::Union{String, Symbol}, value)
+    skey = string(key)
     bag = get_zone_attributes(world, zone_id; create=true)
-    bag[string(key)] = value
+    bag[skey] = value
+    _sync_zone_state_attr!(world, zone_id, skey, value)
     return value
 end
 

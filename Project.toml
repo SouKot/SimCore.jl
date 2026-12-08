@@ -32,6 +32,7 @@ SimCoreGPUExt = ["AcceleratedKernels", "KernelAbstractions"]
 AcceleratedKernels = "0.1, 0.2, 0.3, 0.4"
 DataStructures     = "0.18, 0.19"
 KernelAbstractions = "0.9"
+Random             = "1"
 StaticArrays       = "1"
 julia              = "1.10"
 

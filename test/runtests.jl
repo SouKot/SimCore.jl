@@ -1302,3 +1302,9 @@ end  # @testset "Task 22"
             2; n_zones_per_rep=9999) do seed; (W=1.0,); end
     end
 end  # @testset "Task 23"
+
+include("test_control_network.jl")
+include("test_hardware_planner_phase3a.jl")
+include("test_hardware_planner_phase3b.jl")
+include("test_analysis_and_pipeline.jl")
+include("test_hook_context.jl")

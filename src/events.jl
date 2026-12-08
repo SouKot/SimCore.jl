@@ -308,17 +308,208 @@ end
 """
     CancellableEvent
 
-Wraps any `SimEvent` with a unique ID to allow cancellation via `cancel!(id)`.
+Wraps a compact `isbits` `PackedEvent` (unpackable on demand via `cev.inner`) with a unique
+ID to allow cancellation via `cancel!(id)`. Storing `PackedEvent` instead of an abstract
+`SimEvent` reference keeps `CancellableEvent` and `FlatBinaryMinHeap` nodes `isbitstype`
+with zero per-event heap boxing.
 
-# Fields
+# Fields / Properties
 - `id::UInt64`: unique event ID (use `cancel!(id)` to cancel)
-- `inner::SimEvent`: the wrapped event
+- `packed::PackedEvent`: compact 48-byte inline representation of the event
+- `inner::SimEvent` (property): unpacked `SimEvent` value for backward compatibility
 - `time::Float64`: scheduled simulated time (mirrors the FEL key)
 """
+
+@enum EventKindTag::UInt8 begin
+    EV_NULL               = 0
+    EV_ENTITY_ARRIVAL     = 1
+    EV_PROCESS_COMPLETE   = 2
+    EV_TRANSFER_OUT       = 3
+    EV_RESOURCE_FAILURE   = 4
+    EV_SCHEDULED_CHANGE   = 5
+    EV_LOADING_START      = 6
+    EV_LOADING_COMPLETE   = 7
+    EV_UNLOADING_START    = 8
+    EV_UNLOADING_COMPLETE = 9
+    EV_CUSTOM_USER        = 10
+    EV_EXTERNAL_EXT       = 11
+end
+
+const _EVENT_SYM_LOCK = ReentrantLock()
+const _EVENT_SYM_VEC  = Symbol[
+    :Repair, :DetectorTrip, :OpenDoor, :StartFan, :EvacAlarm,
+    :_accum_check, :_index_pulse, :_outlet_retry, :_upstream_wake, :_feeder_retry,
+]
+const _EVENT_SYM_MAP  = Dict{Symbol, UInt32}(s => UInt32(i) for (i, s) in enumerate(_EVENT_SYM_VEC))
+
+@inline function intern_event_symbol(s::Symbol)::UInt32
+    s === :Repair         && return UInt32(1)
+    s === :DetectorTrip   && return UInt32(2)
+    s === :OpenDoor       && return UInt32(3)
+    s === :StartFan       && return UInt32(4)
+    s === :EvacAlarm      && return UInt32(5)
+    s === :_accum_check   && return UInt32(6)
+    s === :_index_pulse   && return UInt32(7)
+    s === :_outlet_retry  && return UInt32(8)
+    s === :_upstream_wake && return UInt32(9)
+    s === :_feeder_retry  && return UInt32(10)
+    return lock(_EVENT_SYM_LOCK) do
+        get!(_EVENT_SYM_MAP, s) do
+            push!(_EVENT_SYM_VEC, s)
+            UInt32(length(_EVENT_SYM_VEC))
+        end
+    end
+end
+
+@inline function event_symbol(id::UInt32)::Symbol
+    (id >= UInt32(1) && id <= UInt32(10)) && return @inbounds _EVENT_SYM_VEC[Int(id)]
+    return lock(_EVENT_SYM_LOCK) do
+        @inbounds _EVENT_SYM_VEC[Int(id)]
+    end
+end
+
+const _EXT_EVENT_RING_MASK = UInt64(0x0001FFFF)
+const _EXT_EVENT_RING      = Vector{SimEvent}(undef, Int(_EXT_EVENT_RING_MASK + 1))
+const _NEXT_EXT_EVENT_SLOT = Threads.Atomic{UInt64}(UInt64(1))
+
+@inline function _store_ext_event(ev::SimEvent)::UInt64
+    raw = Threads.atomic_add!(_NEXT_EXT_EVENT_SLOT, UInt64(1))
+    slot = ((raw - UInt64(1)) & _EXT_EVENT_RING_MASK) + UInt64(1)
+    @inbounds _EXT_EVENT_RING[Int(slot)] = ev
+    return slot
+end
+
+@inline function _load_ext_event(slot::UInt64)::SimEvent
+    return @inbounds _EXT_EVENT_RING[Int(slot)]
+end
+
+"""
+    PackedEvent
+
+48-byte `isbits` tagged representation of any concrete `SimEvent`.
+Stored inline inside `CancellableEvent`, `FlatBinaryMinHeap`, and `CrossSubModelSyncEvent`
+to eliminate heap allocations and dynamic dispatch on the FEL hot path.
+"""
+struct PackedEvent
+    kind         :: EventKindTag
+    flags        :: UInt8
+    reserved     :: UInt16
+    zone_id      :: Int32
+    priority     :: Int32
+    sym_id       :: UInt32
+    entity_id    :: UInt64
+    secondary_id :: UInt64
+    time         :: Float64
+    aux_float    :: Float64
+end
+
+function pack_event end
+
+@inline pack_event(::NullEvent)::PackedEvent = PackedEvent(
+    EV_NULL, 0x00, 0x0000, Int32(0), Int32(0), UInt32(0),
+    UInt64(0), UInt64(0), 0.0, 0.0,
+)
+
+@inline pack_event(ev::EntityArrival)::PackedEvent = PackedEvent(
+    EV_ENTITY_ARRIVAL, UInt8(ev.is_external), 0x0000, Int32(ev.zone_id), Int32(ev.priority), UInt32(0),
+    ev.entity_id, UInt64(0), ev.time, 0.0,
+)
+
+@inline pack_event(ev::ProcessComplete)::PackedEvent = PackedEvent(
+    EV_PROCESS_COMPLETE, 0x00, 0x0000, Int32(ev.station_id), Int32(0), UInt32(0),
+    ev.entity_id, UInt64(0), ev.time, 0.0,
+)
+
+@inline pack_event(ev::TransferOut)::PackedEvent = PackedEvent(
+    EV_TRANSFER_OUT, 0x00, 0x0000, Int32(ev.dest_zone), Int32(0), UInt32(0),
+    ev.entity_id, UInt64(0), ev.time, 0.0,
+)
+
+@inline pack_event(ev::ResourceFailure)::PackedEvent = PackedEvent(
+    EV_RESOURCE_FAILURE, 0x00, 0x0000, Int32(ev.resource_id), Int32(0), UInt32(0),
+    UInt64(0), UInt64(0), ev.time, Float64(ev.severity),
+)
+
+@inline function pack_event(ev::ScheduledChange{S})::PackedEvent where {S}
+    if S isa Symbol
+        return PackedEvent(
+            EV_SCHEDULED_CHANGE, 0x00, 0x0000, Int32(ev.zone_id), Int32(-20), intern_event_symbol(S),
+            UInt64(0), UInt64(0), ev.time, 0.0,
+        )
+    end
+    slot = _store_ext_event(ev)
+    return PackedEvent(
+        EV_EXTERNAL_EXT, 0x02, 0x0000, Int32(ev.zone_id), Int32(-20), UInt32(0),
+        UInt64(0), slot, ev.time, 0.0,
+    )
+end
+
+@inline pack_event(ev::LoadingStart)::PackedEvent = PackedEvent(
+    EV_LOADING_START, 0x00, 0x0000, Int32(ev.station_id), Int32(0), UInt32(0),
+    ev.item_id, ev.carrier_id, ev.time, ev.duration,
+)
+
+@inline pack_event(ev::LoadingComplete)::PackedEvent = PackedEvent(
+    EV_LOADING_COMPLETE, 0x00, 0x0000, Int32(ev.station_id), Int32(0), UInt32(0),
+    ev.item_id, ev.carrier_id, ev.time, 0.0,
+)
+
+@inline pack_event(ev::UnloadingStart)::PackedEvent = PackedEvent(
+    EV_UNLOADING_START, 0x00, 0x0000, Int32(ev.station_id), Int32(0), UInt32(0),
+    ev.item_id, ev.carrier_id, ev.time, ev.duration,
+)
+
+@inline pack_event(ev::UnloadingComplete)::PackedEvent = PackedEvent(
+    EV_UNLOADING_COMPLETE, 0x00, 0x0000, Int32(ev.station_id), Int32(0), UInt32(0),
+    ev.item_id, ev.carrier_id, ev.time, 0.0,
+)
+
+@inline function pack_event(ev::CustomUserEvent)::PackedEvent
+    sym_id = intern_event_symbol(ev.tag)
+    if isempty(ev.element_id) && ev.payload === nothing && ev.callback === nothing
+        return PackedEvent(
+            EV_CUSTOM_USER, 0x00, 0x0000, Int32(ev.zone_id), Int32(0), sym_id,
+            UInt64(0), UInt64(0), ev.time, ev.interval,
+        )
+    end
+    slot = _store_ext_event(ev)
+    return PackedEvent(
+        EV_CUSTOM_USER, 0x02, 0x0000, Int32(ev.zone_id), Int32(0), sym_id,
+        UInt64(0), slot, ev.time, ev.interval,
+    )
+end
+
+@inline function unpack_event(pe::PackedEvent)::SimEvent
+    k = pe.kind
+    k === EV_ENTITY_ARRIVAL && return EntityArrival(pe.entity_id, Int(pe.zone_id), pe.time, Int(pe.priority), (pe.flags & 0x01) != 0x00)
+    k === EV_PROCESS_COMPLETE && return ProcessComplete(pe.entity_id, Int(pe.zone_id), pe.time)
+    k === EV_TRANSFER_OUT && return TransferOut(pe.entity_id, Int(pe.zone_id), pe.time)
+    k === EV_RESOURCE_FAILURE && return ResourceFailure(Int(pe.zone_id), Float32(pe.aux_float), pe.time)
+    if k === EV_SCHEDULED_CHANGE
+        sid = pe.sym_id
+        sid == UInt32(1) && return ScheduledChange{:Repair}(Int(pe.zone_id), pe.time)
+        sid == UInt32(2) && return ScheduledChange{:DetectorTrip}(Int(pe.zone_id), pe.time)
+        sid == UInt32(3) && return ScheduledChange{:OpenDoor}(Int(pe.zone_id), pe.time)
+        sid == UInt32(4) && return ScheduledChange{:StartFan}(Int(pe.zone_id), pe.time)
+        sid == UInt32(5) && return ScheduledChange{:EvacAlarm}(Int(pe.zone_id), pe.time)
+        return ScheduledChange{event_symbol(sid)}(Int(pe.zone_id), pe.time)
+    end
+    k === EV_NULL && return NullEvent()
+    k === EV_LOADING_START && return LoadingStart(pe.secondary_id, pe.entity_id, Int(pe.zone_id), pe.time, pe.aux_float)
+    k === EV_LOADING_COMPLETE && return LoadingComplete(pe.secondary_id, pe.entity_id, Int(pe.zone_id), pe.time)
+    k === EV_UNLOADING_START && return UnloadingStart(pe.secondary_id, pe.entity_id, Int(pe.zone_id), pe.time, pe.aux_float)
+    k === EV_UNLOADING_COMPLETE && return UnloadingComplete(pe.secondary_id, pe.entity_id, Int(pe.zone_id), pe.time)
+    if k === EV_CUSTOM_USER
+        (pe.flags & 0x02) != 0x00 && return _load_ext_event(pe.secondary_id)
+        return CustomUserEvent(Int(pe.zone_id), "", event_symbol(pe.sym_id), pe.time, nothing, pe.aux_float, nothing)
+    end
+    return _load_ext_event(pe.secondary_id)
+end
+
 struct CancellableEvent
-    id    :: UInt64
-    inner :: SimEvent
-    time  :: Float64
+    id     :: UInt64
+    packed :: PackedEvent
+    time   :: Float64
 end
 
 """
@@ -326,5 +517,16 @@ end
 
 Create a cancellable event with an auto-assigned unique ID.
 """
-CancellableEvent(event::SimEvent, time::Float64) =
-    CancellableEvent(next_event_id!(), event, time)
+@inline CancellableEvent(id::Integer, ev::SimEvent, time::Real) =
+    CancellableEvent(UInt64(id), pack_event(ev), Float64(time))
+@inline CancellableEvent(ev::SimEvent, time::Real) =
+    CancellableEvent(next_event_id!(), pack_event(ev), Float64(time))
+@inline CancellableEvent(pe::PackedEvent, time::Real) =
+    CancellableEvent(next_event_id!(), pe, Float64(time))
+
+@inline function Base.getproperty(cev::CancellableEvent, s::Symbol)
+    s === :inner && return unpack_event(getfield(cev, :packed))
+    return getfield(cev, s)
+end
+
+Base.propertynames(::CancellableEvent) = (:id, :packed, :time, :inner)

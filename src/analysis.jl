@@ -16,43 +16,7 @@ for df ≥ 10.
 Design ref: Sprint 4I · Tasks 14-16
 """
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Internal: t-critical value approximation
-# ─────────────────────────────────────────────────────────────────────────────
-
-"""
-    _t_critical(df::Int, alpha::Float64) → Float64
-
-Two-tailed t-distribution critical value for a 95% CI (alpha=0.025).
-Uses a lookup table for common df values and the approximation
-`t ≈ 1.96 + 0.3/sqrt(df)` for df not in the table.
-
-Accurate to < 1% for df ≥ 10 without requiring Distributions.jl.
-"""
-function _t_critical(df::Int, alpha::Float64)
-    # Lookup table for common degrees of freedom (alpha=0.025, two-tailed)
-    if alpha ≈ 0.025
-        df == 1  && return 12.706
-        df == 2  && return  4.303
-        df == 3  && return  3.182
-        df == 4  && return  2.776
-        df == 5  && return  2.571
-        df == 6  && return  2.447
-        df == 7  && return  2.365
-        df == 8  && return  2.306
-        df == 9  && return  2.262
-        df == 10 && return  2.228
-        df == 15 && return  2.131
-        df == 20 && return  2.086
-        df == 25 && return  2.060
-        df == 29 && return  2.045
-        df >= 30 && return  1.960 + 0.3 / sqrt(Float64(df))   # asymptotic approx
-    elseif alpha ≈ 0.05
-        df >= 30 && return  1.645 + 0.2 / sqrt(Float64(df))
-    end
-    # General approximation (less accurate for small df but acceptable for df≥10)
-    return 1.96 + 0.3 / sqrt(max(1.0, Float64(df)))
-end
+# _t_critical(df::Int, alpha::Float64) is defined in student_t.jl (exact zero-alloc solver).
 
 # ─────────────────────────────────────────────────────────────────────────────
 # TASK 14 — check_littles_law

@@ -165,6 +165,8 @@ StatsPipeline(warmup=WARMUP_NONE)            # terminating simulation
 """
 mutable struct StatsPipeline
     warmup        :: WarmupPolicy
+    warmup_metric :: Symbol
+    warmup_queue  :: WarmupPolicy
     # Built-in collectors ─────────────────────────────────────────────────────
     sojourn       :: MeanCollector
     wait          :: MeanCollector
@@ -234,17 +236,23 @@ function StatsPipeline(;
     welch_threshold   :: Float64    = 0.05,
     record_samples    :: Bool       = false,
     max_samples       :: Int        = 500_000,
+    warmup_metric     :: Symbol     = :sojourn,
 )
+    warmup_metric in (:sojourn, :queue_length, :both) ||
+        throw(ArgumentError("StatsPipeline: unknown warmup_metric :$warmup_metric. Expected :sojourn, :queue_length, or :both"))
     policy = WarmupPolicy(mode=warmup, warmup_n=warmup_n,
                           welch_window_size=welch_window,
                           welch_threshold=welch_threshold)
+    policy_queue = WarmupPolicy(mode=warmup, warmup_n=warmup_n,
+                                welch_window_size=welch_window,
+                                welch_threshold=welch_threshold)
     sj_buf, wt_buf = if record_samples
         sizehint!(Float64[], max_samples), sizehint!(Float64[], max_samples)
     else
         Float64[], Float64[]   # empty; never grown when record_samples=false
     end
     StatsPipeline(
-        policy,
+        policy, warmup_metric, policy_queue,
         MeanCollector(), MeanCollector(),
         WeightedMeanCollector(), WeightedMeanCollector(),
         WeightedMeanCollector(), WeightedMeanCollector(),
@@ -256,6 +264,12 @@ function StatsPipeline(;
         0, 0, 0,
         record_samples, max_samples, sj_buf, wt_buf,
     )
+end
+
+@inline function _warmup_done(p::StatsPipeline)::Bool
+    p.warmup_metric === :sojourn      && return p.warmup.complete
+    p.warmup_metric === :queue_length && return p.warmup_queue.complete
+    return p.warmup.complete && p.warmup_queue.complete
 end
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -297,9 +311,10 @@ function record_departure!(p::StatsPipeline, wait_time::Float64, sojourn_time::F
     fit!(p.departures, 1)
     fit!(p.events, 1)
 
-    # Warmup check — use queue_length=0 as placeholder; Welch watches sojourn itself
-    tick_warmup!(p.warmup, sojourn_time, p._total_departures_raw)
-    p.warmup.complete || return p
+    if p.warmup_metric === :sojourn || p.warmup_metric === :both
+        tick_warmup!(p.warmup, sojourn_time, p._total_departures_raw)
+    end
+    _warmup_done(p) || return p
     p._total_departures_postwarmup += 1
 
     # Post-warmup: streaming stats (always)
@@ -330,9 +345,11 @@ Record the current system occupancy held for time interval `dt`.
 After warmup, updates `sys_size`, `q_size`, and `queue_ext`.
 """
 function record_queue_length!(p::StatsPipeline, length_sys::Int, length_q::Int, dt::Float64)
-    # Feed queue length to WelchDetector (used when mode=WARMUP_AUTO)
-    tick_warmup!(p.warmup, Float64(length_sys), p._total_departures_raw)
-    p.warmup.complete || return p
+    # Feed queue length to independent warmup_queue detector (never mixes scales into sojourn WelchDetector)
+    if p.warmup_metric === :queue_length || p.warmup_metric === :both
+        tick_warmup!(p.warmup_queue, Float64(length_sys), p._total_departures_raw)
+    end
+    _warmup_done(p) || return p
 
     dt <= 0.0 && return p   # guard: skip zero-width intervals
     fit!(p.sys_size,  Float64(length_sys), dt)
@@ -359,7 +376,7 @@ After warmup, updates the `util` (server utilization) weighted mean collector.
 `ρ = busy_time / elapsed_time` is recovered via `value(p.util)`.
 """
 function record_utilization!(p::StatsPipeline, busy_dt::Float64)
-    p.warmup.complete || return p
+    _warmup_done(p) || return p
     fit!(p.util, 1.0, busy_dt)   # 1.0 = "busy"; weight = duration
     return p
 end
@@ -378,7 +395,7 @@ record_idle!(p,         server_was_busy ? 0.0 : dt)
 ```
 """
 function record_idle!(p::StatsPipeline, idle_dt::Float64)
-    p.warmup.complete || return p
+    _warmup_done(p) || return p
     fit!(p.util, 0.0, idle_dt)   # 0.0 = "idle"; weight = duration → keeps denominator growing
     return p
 end
@@ -390,8 +407,22 @@ Record time interval `dt` during which the resource was available.
 Used to compute machine availability: A = uptime / elapsed_sim_time.
 """
 function record_uptime!(p::StatsPipeline, dt::Float64)
-    p.warmup.complete || return p
+    _warmup_done(p) || return p
+    dt <= 0.0 && return p
     fit!(p.avail, 1.0, dt)
+    return p
+end
+
+"""
+    record_downtime!(p::StatsPipeline, dt::Float64) → p
+
+Record time interval `dt` during which the resource was unavailable (failed/down).
+Required alongside `record_uptime!` so availability `A = uptime / (uptime + downtime)`.
+"""
+function record_downtime!(p::StatsPipeline, dt::Float64)
+    _warmup_done(p) || return p
+    dt <= 0.0 && return p
+    fit!(p.avail, 0.0, dt)
     return p
 end
 
@@ -532,7 +563,7 @@ function sim_summary(p::StatsPipeline)
         Wq_quantile      = qt_wait,
         queue_min        = ext.min,
         queue_max        = ext.max,
-        warmup_complete  = p.warmup.complete,
+        warmup_complete  = _warmup_done(p),
     )
 
     isempty(p._custom) && return base
@@ -550,12 +581,12 @@ end
 # ─────────────────────────────────────────────────────────────────────────────
 
 """
-    reset!(p::StatsPipeline) → p
+    reset_delta!(p::StatsPipeline) → p
 
-Reset all collectors and warmup state. `p` is fully reusable after reset.
-Warmup mode and parameters are preserved — only the state counters are cleared.
+Reset all collectors, raw counters, and sample buffers without resetting warmup state.
+Used by PDES submodels between synchronization windows for zero-allocation delta merging.
 """
-function reset!(p::StatsPipeline)
+function reset_delta!(p::StatsPipeline)
     reset!(p.sojourn);    reset!(p.wait)
     reset!(p.sys_size);   reset!(p.q_size)
     reset!(p.util);       reset!(p.avail)
@@ -568,11 +599,25 @@ function reset!(p::StatsPipeline)
     p._total_departures_raw = 0
     p._total_departures_postwarmup = 0
 
-    # Re-open sample buffers
     empty!(p._sojourn_samples)
     empty!(p._wait_samples)
 
-    # Re-arm warmup
+    for (_, collector, _, _) in p._custom
+        reset!(collector)
+    end
+    return p
+end
+
+"""
+    reset!(p::StatsPipeline) → p
+
+Reset all collectors and warmup state. `p` is fully reusable after reset.
+Warmup mode and parameters are preserved — only the state counters are cleared.
+"""
+function reset!(p::StatsPipeline)
+    reset_delta!(p)
+
+    # Re-arm warmup (both sojourn and queue detectors)
     p.warmup.complete      = p.warmup.mode in (WARMUP_NONE, WARMUP_IMMEDIATE)
     p.warmup._n_departures = 0
     if p.warmup._welch !== nothing
@@ -581,9 +626,12 @@ function reset!(p::StatsPipeline)
             threshold   = p.warmup._welch.threshold)
     end
 
-    # Reset user collectors
-    for (_, collector, _, _) in p._custom
-        reset!(collector)
+    p.warmup_queue.complete      = p.warmup_queue.mode in (WARMUP_NONE, WARMUP_IMMEDIATE)
+    p.warmup_queue._n_departures = 0
+    if p.warmup_queue._welch !== nothing
+        p.warmup_queue._welch = WelchDetector(
+            window_size = p.warmup_queue._welch.window_size,
+            threshold   = p.warmup_queue._welch.threshold)
     end
 
     return p
@@ -668,6 +716,7 @@ function Base.merge!(dst::StatsPipeline, src::StatsPipeline)
 
     # Warmup: dst is complete if either LP declared completion
     dst.warmup.complete = dst.warmup.complete || src.warmup.complete
+    dst.warmup_queue.complete = dst.warmup_queue.complete || src.warmup_queue.complete
 
     return dst
 end

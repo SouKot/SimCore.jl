@@ -54,6 +54,7 @@ mutable struct SimStats
     warmup_complete        :: Bool
     recent_service_samples :: Vector{Float64}
     recent_wait_samples    :: Vector{Float64}
+    recent_sample_cursor   :: Int
 end
 
 """
@@ -64,7 +65,7 @@ Create a fresh statistics accumulator (all zeros, warmup incomplete).
 SimStats() = SimStats(0, 0, 0, 0,
                       0.0, 0, 0.0, 0, 0.0, 0,
                       0.0, 0.0, 0.0, false,
-                      Float64[], Float64[])
+                      Float64[], Float64[], 0)
 
 SimStats(total_events::Int, total_arrivals::Int, total_departures::Int, blocked_count::Int,
          queue_length_sum::Float64, queue_length_samples::Int, wait_time_sum::Float64, wait_time_samples::Int,
@@ -73,7 +74,17 @@ SimStats(total_events::Int, total_arrivals::Int, total_departures::Int, blocked_
     SimStats(total_events, total_arrivals, total_departures, blocked_count,
              queue_length_sum, queue_length_samples, wait_time_sum, wait_time_samples,
              sojourn_time_sum, sojourn_time_samples, busy_time, uptime, elapsed_sim_time, warmup_complete,
-             Float64[], Float64[])
+             Float64[], Float64[], 0)
+
+SimStats(total_events::Int, total_arrivals::Int, total_departures::Int, blocked_count::Int,
+         queue_length_sum::Float64, queue_length_samples::Int, wait_time_sum::Float64, wait_time_samples::Int,
+         sojourn_time_sum::Float64, sojourn_time_samples::Int, busy_time::Float64, uptime::Float64,
+         elapsed_sim_time::Float64, warmup_complete::Bool,
+         recent_service_samples::Vector{Float64}, recent_wait_samples::Vector{Float64}) =
+    SimStats(total_events, total_arrivals, total_departures, blocked_count,
+             queue_length_sum, queue_length_samples, wait_time_sum, wait_time_samples,
+             sojourn_time_sum, sojourn_time_samples, busy_time, uptime, elapsed_sim_time, warmup_complete,
+             recent_service_samples, recent_wait_samples, 0)
 
 """
     reset_stats!(stats)
@@ -97,6 +108,7 @@ function reset_stats!(stats::SimStats)
     stats.warmup_complete      = false
     empty!(stats.recent_service_samples)
     empty!(stats.recent_wait_samples)
+    stats.recent_sample_cursor = 0
     return stats
 end
 
@@ -123,13 +135,20 @@ function record_departure!(stats::SimStats, wait_time::Float64, sojourn_time::Fl
     stats.total_events    += 1
     stats.total_departures += 1
     srv_time = max(0.0, sojourn_time - wait_time)
-    push!(stats.recent_service_samples, srv_time)
-    push!(stats.recent_wait_samples, wait_time)
-    if length(stats.recent_service_samples) > 20_000
-        popfirst!(stats.recent_service_samples)
+    if length(stats.recent_service_samples) < 20_000
+        push!(stats.recent_service_samples, srv_time)
+    else
+        idx = stats.recent_sample_cursor + 1
+        idx > 20_000 && (idx = 1)
+        stats.recent_sample_cursor = idx
+        @inbounds stats.recent_service_samples[idx] = srv_time
     end
-    if length(stats.recent_wait_samples) > 20_000
-        popfirst!(stats.recent_wait_samples)
+    if length(stats.recent_wait_samples) < 20_000
+        push!(stats.recent_wait_samples, wait_time)
+    else
+        idx = stats.recent_sample_cursor
+        (idx < 1 || idx > 20_000) && (idx = 1)
+        @inbounds stats.recent_wait_samples[idx] = wait_time
     end
     stats.warmup_complete || return stats
     stats.wait_time_sum        += wait_time

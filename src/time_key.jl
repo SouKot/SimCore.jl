@@ -35,7 +35,7 @@ Convert an integer picosecond tick back to `Float64` simulated seconds.
 @inline function from_picoseconds(t_ps::Int64)::Float64
     t_ps == typemax(Int64) && return Inf
     t_ps == typemin(Int64) && return -Inf
-    return Float64(t_ps) * SEC_PER_PICOSECOND
+    return Float64(t_ps) / 1.0e12
 end
 
 """
@@ -107,4 +107,26 @@ Extract the target/owning zone ID from a `SimEvent` (`0` if not zone-specific).
 @inline default_event_zone(e::LoadingComplete)::Int32      = Int32(e.station_id)
 @inline default_event_zone(e::UnloadingStart)::Int32       = Int32(e.station_id)
 @inline default_event_zone(e::UnloadingComplete)::Int32    = Int32(e.station_id)
+
+# Fallback pack_event for external user-defined SimEvent subtypes (defined here after
+# default_event_zone and default_event_priority_eps are available).
+@inline function pack_event(ev::SimEvent)::PackedEvent
+    slot = _store_ext_event(ev)
+    return PackedEvent(
+        EV_EXTERNAL_EXT, 0x02, 0x0000, default_event_zone(ev), default_event_priority_eps(ev),
+        UInt32(0), UInt64(0), slot, 0.0, 0.0,
+    )
+end
+
+@inline function default_event_priority_eps(pe::PackedEvent)::Int32
+    k = pe.kind
+    k === EV_ENTITY_ARRIVAL && return Int32(10)
+    (k === EV_PROCESS_COMPLETE || k === EV_TRANSFER_OUT ||
+     k === EV_UNLOADING_COMPLETE || k === EV_LOADING_COMPLETE) && return Int32(-10)
+    k === EV_SCHEDULED_CHANGE && return Int32(-20)
+    k === EV_EXTERNAL_EXT && return pe.priority
+    return Int32(0)
+end
+
+@inline default_event_zone(pe::PackedEvent)::Int32 = pe.zone_id
 
