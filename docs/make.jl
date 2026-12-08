@@ -16,6 +16,8 @@ makedocs(
         "Warmup Detection" => "warmup.md",
         "Statistics Pipeline" => "pipeline.md",
         "Output Analysis" => "analysis.md",
+        "Control Networks & Tables" => "control_and_tables.md",
+        "Hardware Planner" => "hardware_planner.md",
         "Hardware Acceleration" => "gpu.md",
         "API Reference" => "api.md",
     ],

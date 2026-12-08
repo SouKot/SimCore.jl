@@ -4,16 +4,19 @@
 
 ```@docs
 SimClock
-set_speed!
+pause!
 unpause!
+set_speed!
 step_once!
 throttle!
+reset!
+is_paused
 sim_time
 ```
 
 ---
 
-## Events & Scheduling
+## Events, Total Ordering & Per-Zone RNGs
 
 ```@docs
 SimEvent
@@ -21,10 +24,54 @@ EntityArrival
 ProcessComplete
 ResourceFailure
 ScheduledChange
+TransferOut
 CustomUserEvent
 CancellableEvent
 cancel!
 is_cancelled
+PackedEvent
+EventKey
+to_picoseconds
+from_picoseconds
+default_event_priority_eps
+default_event_zone
+enable_zone_rngs!
+disable_zone_rngs!
+get_zone_rng
+```
+
+---
+
+## HookContext & PortDirectory Plumbing
+
+```@docs
+HookContext
+PortCandidate
+PortDirectory
+register_entity_handle!
+register_port!
+register_port_wire!
+```
+
+---
+
+## Control Networks & SimTable
+
+```@docs
+AbstractControlNode
+ControlInputState
+LogicControlNode
+TimeDelayNode
+DeadbandNode
+ActuatorBinding
+FluidCommand
+ControlNetwork
+set_control_input!
+evaluate_control_network!
+next_pending_delay_time
+SimTable
+parse_csv_table
+table_to_csv
 ```
 
 ---
@@ -52,14 +99,21 @@ record_idle!
 record_uptime!
 record_blocked!
 sim_summary
-reset!
 ```
 
 ---
 
-## Output Analysis & Verification
+## Hardware Planner & Output Analysis
 
 ```@docs
+HardwareProfile
+WorkloadProfile
+EngineCapabilities
+ExecutionOverrides
+ExecutionPlan
+probe_hardware
+arbitrate_execution_plan
+execution_plan_to_dict
 check_littles_law
 batch_means_ci
 replicate

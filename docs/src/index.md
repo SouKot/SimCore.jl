@@ -1,24 +1,24 @@
 # SimCore.jl
 
-*Foundational discrete-event simulation engine, streaming statistics, and transient warmup detection in Julia.*
+*Foundational discrete-event simulation engine, deterministic 128-bit event ordering, streaming statistics, control networks, and hardware execution planning in Julia.*
 
 [![CI](https://github.com/SouKot/SimCore.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/SouKot/SimCore.jl/actions/workflows/CI.yml)
-[![Version](https://juliahub.com/docs/packages/SimCore/version.svg)](https://juliahub.com/ui/Packages/SimCore/0.1.0)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 
 ---
 
 ## Overview
 
-`SimCore.jl` provides the core event scheduling, clock synchronization, online statistical accumulators, and output analysis primitives for scientific simulation. It serves as the independent foundational engine for [`SimDES.jl`](https://github.com/SouKot/SimDES.jl) and hybrid agent-based systems.
+`SimCore.jl` provides the core event scheduling, deterministic clock synchronization, online statistical accumulators, control logic networks, tabular schedules, and output analysis primitives for scientific simulation. It serves as the independent foundational kernel for [`SimDES.jl`](https://github.com/SouKot/SimDES.jl) and coupled multi-physics / agent-based systems.
 
 ### Scope & Design Boundaries
 
-- **Discrete-Event Scheduling:** Future Event List (FEL) management, unique event dispatch, cancellation, and simulation clock throttle (`SimClock`).
+- **Deterministic Event Scheduling:** 24-byte `EventKey` total-order priority keys in integer picoseconds (`10^-12 s`), zero-allocation `PackedEvent` records, $O(1)$ lazy cancellation, per-zone `Xoshiro` RNG streams, and `SimClock` wall-clock throttling.
+- **Hook Execution Plumbing & Port Topology:** Thread-safe task-local `HookContext` (`with_hook_context`, `current_ctx`), unboxed `EntityHandle` addressing, and `PortDirectory` wiring.
+- **Control Networks & Tabular Data:** Event-driven `ControlNetwork` DAG (`LogicControlNode`, `TimeDelayNode`, `DeadbandNode`, `ActuatorBinding`, `FluidCommand`) and typed `SimTable` CSV/JSON schedule stores.
 - **Streaming Mathematical Accumulators:** Single-pass Welford online variance, Rajan running extrema, and Jain-Chlamtac $P^2$ streaming quantiles.
-- **Warmup Detection:** Automated initialization bias detection via Welch moving-average smoothing (Welch 1983).
-- **Statistical Pipeline:** Composable, multi-metric accumulation pipeline (`StatsPipeline`) with Little's Law verification.
-- **Hardware Acceleration Boundaries:** Discrete event loops execute strictly on CPU threads. Post-simulation batch reductions and histograms are parallelized via the `SimCoreGPUExt` package extension (`KernelAbstractions.jl` / `AcceleratedKernels.jl`).
+- **Warmup Detection & Exact Inference:** Automated initialization bias detection via Welch moving-average smoothing (Welch 1983), composable `StatsPipeline` with Little's Law verification, and exact Student-$t$ confidence intervals.
+- **Hardware Assessment & Acceleration Boundaries:** `HardwareProfile`, `WorkloadProfile`, and `arbitrate_execution_plan` for CPU/GPU coordination. Discrete event loops execute strictly on CPU threads; post-simulation batch reductions and histograms are parallelized via `SimCoreGPUExt` (`KernelAbstractions.jl` / `AcceleratedKernels.jl`).
 
 ---
 
@@ -31,15 +31,15 @@ Pkg.add("SimCore")
 
 ---
 
-## Early Stage Advisory (`v0.1.0`)
+## Development Status (`v0.2.0`)
 
-> **Notice:** `SimCore.jl` is in active early-stage development (`v0.1.0`). While all mathematical accumulators and test suites undergo continuous numerical verification, APIs may evolve prior to `v1.0.0`. Numerical bugs, edge cases, or documentation inaccuracies should be reported on [GitHub Issues](https://github.com/SouKot/SimCore.jl/issues).
+> **Notice:** `SimCore.jl` is at version `v0.2.0`. While all mathematical accumulators, deterministic ordering invariants, and test suites pass verification, APIs may refine prior to `v1.0.0`. Numerical bugs, edge cases, or documentation inaccuracies can be reported on [GitHub Issues](https://github.com/SouKot/SimCore.jl/issues).
 
 ---
 
 ## AI Collaboration Disclosure
 
-This codebase was developed with the assistance of **Google DeepMind Antigravity**, an agentic AI pair programmer. All mathematical formulations, statistical invariants (Welford recurrence, $P^2$ quantile parabolic interpolation, Welch windowing), and test suites have been verified through empirical unit tests and analytical queueing theory benchmarks.
+This codebase was developed with the assistance of **Google DeepMind Antigravity**, an agentic AI pair programmer. All mathematical formulations, statistical invariants (Welford recurrence, $P^2$ quantile parabolic interpolation, exact Student-$t$ quantiles, Welch windowing), and test suites have been verified through empirical unit tests and analytical queueing theory benchmarks.
 
 ---
 
@@ -68,13 +68,11 @@ include("examples/03_littles_law_audit.jl")
 
 ---
 
----
-
 ## Environment & Local Documentation Build
 
 * **Operating System**: **Ubuntu 26.04.1 LTS** (`x86_64`)
-* **Julia Compatibility**: Julia 1.10.12 LTS and Julia 1.13.0 (all 396 tests passing clean, 100%)
-* **CI/CD Status**: Automated GitHub Actions workflows are currently **paused** (manual trigger via `workflow_dispatch` only).
+* **Julia Compatibility**: Julia 1.10+ and Julia 1.13 (`909/909` tests passing, 100%, including `Aqua` quality checks and `SimCoreGPUExt`)
+* **CI/CD Status**: Automated GitHub Actions documentation builds are configured for manual `workflow_dispatch`.
 * **Building Documentation Locally**:
   ```bash
   julia --project=docs -e 'using Pkg; Pkg.develop(PackageSpec(path=pwd())); Pkg.instantiate(); include("docs/make.jl")'
@@ -90,6 +88,8 @@ Pages = [
     "warmup.md",
     "pipeline.md",
     "analysis.md",
+    "control_and_tables.md",
+    "hardware_planner.md",
     "gpu.md",
     "api.md",
 ]
