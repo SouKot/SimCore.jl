@@ -428,11 +428,22 @@ end
 
 function _read_file_into_buf!(buf::Vector{UInt8}, path::String)::Int
     isempty(path) && return -1
-    fd = ccall(:open, Cint, (Cstring, Cint), path, Cint(0))
-    fd < 0 && return -1
-    n = GC.@preserve buf ccall(:read, Cssize_t, (Cint, Ptr{UInt8}, Csize_t), fd, pointer(buf), Csize_t(length(buf)))
-    ccall(:close, Cint, (Cint,), fd)
-    return n < 0 ? -1 : Int(n)
+    @static if Sys.iswindows()
+        isfile(path) || return -1
+        try
+            return open(path, "r") do io
+                Int(readbytes!(io, buf, length(buf)))
+            end
+        catch
+            return -1
+        end
+    else
+        fd = ccall(:open, Cint, (Cstring, Cint), path, Cint(0))
+        fd < 0 && return -1
+        n = GC.@preserve buf ccall(:read, Cssize_t, (Cint, Ptr{UInt8}, Csize_t), fd, pointer(buf), Csize_t(length(buf)))
+        ccall(:close, Cint, (Cint,), fd)
+        return n < 0 ? -1 : Int(n)
+    end
 end
 
 function _parse_proc_stat_bytes(buf::Vector{UInt8}, len::Int)::Tuple{Bool, UInt64, UInt64}
