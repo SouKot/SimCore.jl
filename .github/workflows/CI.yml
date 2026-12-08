@@ -1,7 +1,12 @@
 name: CI
 
-# Automated CI paused for now — manual trigger only
 on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
   workflow_dispatch:
 
 concurrency:

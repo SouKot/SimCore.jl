@@ -1,7 +1,7 @@
 # SimCore.jl
 
 [![CI](https://github.com/SouKot/SimCore.jl/actions/workflows/CI.yml/badge.svg?branch=main)](https://github.com/SouKot/SimCore.jl/actions/workflows/CI.yml?query=branch%3Amain)
-[![Documentation](https://img.shields.io/badge/docs-stable-blue.svg)](https://SouKot.github.io/SimCore.jl/stable/)
+[![Documentation](https://img.shields.io/badge/docs-dev-blue.svg)](https://SouKot.github.io/SimCore.jl/dev/)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![Version](https://img.shields.io/badge/version-0.2.0-green.svg)](https://github.com/SouKot/SimCore.jl/releases)
 
@@ -78,8 +78,8 @@ To prevent ambiguity regarding acceleration claims:
 ```julia
 using SimCore
 
-# Initialize a streaming statistics pipeline with Welch warmup detection
-pipeline = StatsPipeline(warmup=WARMUP_WELCH, warmup_n=1000)
+# Initialize a streaming statistics pipeline with Welch warmup detection (WARMUP_AUTO)
+pipeline = StatsPipeline(warmup=WARMUP_AUTO)
 
 # Simulate arrival and departure updates
 for i in 1:10_000
@@ -90,7 +90,7 @@ end
 
 summary = sim_summary(pipeline)
 println("Mean sojourn time: ", summary.W)
-println("Estimated P95:     ", summary.W_p95)
+println("Estimated P95:     ", summary.W_quantile)
 ```
 
 ---
@@ -133,8 +133,8 @@ clock = SimClock(1.0) # Real-time throttled clock
 fel   = PriorityQueue{CancellableEvent, Float64}()
 
 # Schedule events
-ev1 = CancellableEvent(EntityArrival(UInt64(101), 1, 1.5), 1.5)
-push!(fel, ev1 => 1.5)
+ev1 = CancellableEvent(EntityArrival(UInt64(101), 1, 0.05), 0.05)
+push!(fel, ev1 => 0.05)
 
 # Step one event:
 cev, t = dequeue_pair!(fel)
@@ -148,8 +148,8 @@ println("Dispatched $(typeof(cev.inner)) at simulated time t = $t")
 
 The current codebase is tested and verified on:
 * **Operating System**: **Ubuntu 26.04.1 LTS** (`x86_64`, Linux kernel 6.x)
-* **Julia Versions**: Julia 1.10.12 LTS and Julia 1.13.0 (all 396 tests passing clean, 100%)
-* **Automated CI/CD Status**: Automated GitHub Actions workflows are currently **paused** (manual trigger via `workflow_dispatch` only).
+* **Julia Versions**: Julia 1.10 LTS and Julia 1.13 (909+ test assertions passing clean)
+* **Automated CI/CD Status**: Automated GitHub Actions workflows (`CI.yml`, `Documentation.yml`, `TagBot.yml`) run on pushes and pull requests to `main`.
 
 ---
 
@@ -183,9 +183,9 @@ xdg-open docs/build/index.html
 
 ---
 
-## 9. Early-Stage Development Advisory (v0.1.0)
+## 9. Early-Stage Development Advisory (v0.2.0)
 
-`SimCore.jl` is released under Semantic Versioning at **`v0.1.0`**. While core algorithms are mathematically verified and covered by test suites, the public API is under active development and may evolve in response to community usage. Feedback, issue reports, and mathematical validation contributions are welcomed via GitHub issues.
+`SimCore.jl` is currently at Semantic Versioning **`v0.2.0`**. While core algorithms are mathematically verified and covered by test suites, the public API is under active development and may evolve in response to community usage. Feedback, issue reports, and mathematical validation contributions are welcomed via GitHub issues.
 
 ---
 
