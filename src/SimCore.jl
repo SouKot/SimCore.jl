@@ -51,7 +51,8 @@ export CancellableEvent, cancel!, next_event_id!, is_cancelled
 export EventKindTag, EV_NULL, EV_ENTITY_ARRIVAL, EV_PROCESS_COMPLETE, EV_TRANSFER_OUT,
        EV_RESOURCE_FAILURE, EV_SCHEDULED_CHANGE, EV_LOADING_START, EV_LOADING_COMPLETE,
        EV_UNLOADING_START, EV_UNLOADING_COMPLETE, EV_CUSTOM_USER, EV_EXTERNAL_EXT
-export PackedEvent, pack_event, unpack_event, intern_event_symbol, event_symbol
+export PackedEvent, pack_event, unpack_event, release_packed_event!,
+       intern_event_symbol, event_symbol
 export PICOSECONDS_PER_SEC, SEC_PER_PICOSECOND, to_picoseconds, from_picoseconds,
        EventKey, default_event_priority_eps, default_event_zone
 export enable_zone_rngs!, disable_zone_rngs!, get_zone_rng, next_zone_event_seq!

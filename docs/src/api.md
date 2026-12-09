@@ -30,6 +30,7 @@ CancellableEvent
 cancel!
 is_cancelled
 PackedEvent
+release_packed_event!
 EventKey
 to_picoseconds
 from_picoseconds

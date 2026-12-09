@@ -123,7 +123,7 @@ julia --project=. examples/03_littles_law_audit.jl
 
 ## Development Status, AI Disclosure & License
 
-`SimCore.jl` is currently in pre-`v1.0` development (`v0.2.0`). Public APIs may evolve based on community feedback; issue reports and analytical audit contributions are welcome via [GitHub Issues](https://github.com/SouKot/SimCore.jl/issues).
+`SimCore.jl` is currently in pre-`v1.0` development (`v0.2.1`). Public APIs may evolve based on community feedback; issue reports and analytical audit contributions are welcome via [GitHub Issues](https://github.com/SouKot/SimCore.jl/issues).
 
 Portions of this codebase were developed with AI pair-programming assistance under human engineering review and formal test verification in [`test/runtests.jl`](test/runtests.jl).
 

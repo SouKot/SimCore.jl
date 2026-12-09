@@ -368,19 +368,79 @@ end
     end
 end
 
-const _EXT_EVENT_RING_MASK = UInt64(0x0001FFFF)
-const _EXT_EVENT_RING      = Vector{SimEvent}(undef, Int(_EXT_EVENT_RING_MASK + 1))
-const _NEXT_EXT_EVENT_SLOT = Threads.Atomic{UInt64}(UInt64(1))
-
-@inline function _store_ext_event(ev::SimEvent)::UInt64
-    raw = Threads.atomic_add!(_NEXT_EXT_EVENT_SLOT, UInt64(1))
-    slot = ((raw - UInt64(1)) & _EXT_EVENT_RING_MASK) + UInt64(1)
-    @inbounds _EXT_EVENT_RING[Int(slot)] = ev
-    return slot
+mutable struct _ExtEventArena
+    lock      :: ReentrantLock
+    slots     :: Vector{SimEvent}
+    gens      :: Vector{UInt32}
+    free_list :: Vector{UInt32}
 end
 
-@inline function _load_ext_event(slot::UInt64)::SimEvent
-    return @inbounds _EXT_EVENT_RING[Int(slot)]
+const _EXT_EVENT_ARENA = _ExtEventArena(
+    ReentrantLock(),
+    SimEvent[],
+    UInt32[],
+    UInt32[],
+)
+
+@inline function _encode_ext_handle(slot::UInt32, gen::UInt32)::UInt64
+    return (UInt64(gen) << 32) | UInt64(slot)
+end
+
+function _store_ext_event(ev::SimEvent)::UInt64
+    arena = _EXT_EVENT_ARENA
+    return lock(arena.lock) do
+        if !isempty(arena.free_list)
+            slot = pop!(arena.free_list)
+            @inbounds arena.slots[Int(slot)] = ev
+            @inbounds gen = arena.gens[Int(slot)]
+            return _encode_ext_handle(slot, gen)
+        else
+            push!(arena.slots, ev)
+            push!(arena.gens, UInt32(1))
+            slot = UInt32(length(arena.slots))
+            return _encode_ext_handle(slot, UInt32(1))
+        end
+    end
+end
+
+function _load_ext_event(handle::UInt64)::SimEvent
+    slot = Int(handle & UInt64(0xFFFFFFFF))
+    gen  = UInt32(handle >> 32)
+    arena = _EXT_EVENT_ARENA
+    return lock(arena.lock) do
+        if slot < 1 || slot > length(arena.slots) || @inbounds(arena.gens[slot]) != gen || gen == UInt32(0)
+            throw(ErrorException("SimCore: invalid or already-released external event handle (slot=$slot, gen=$gen)"))
+        end
+        return @inbounds arena.slots[slot]
+    end
+end
+
+function _release_ext_event!(handle::UInt64)::Nothing
+    slot = Int(handle & UInt64(0xFFFFFFFF))
+    gen  = UInt32(handle >> 32)
+    gen == UInt32(0) && return nothing
+    arena = _EXT_EVENT_ARENA
+    lock(arena.lock) do
+        if slot >= 1 && slot <= length(arena.slots) && @inbounds(arena.gens[slot]) == gen
+            @inbounds arena.slots[slot] = NullEvent()
+            next_gen = gen == typemax(UInt32) ? UInt32(1) : (gen + UInt32(1))
+            @inbounds arena.gens[slot] = next_gen
+            push!(arena.free_list, UInt32(slot))
+        end
+    end
+    return nothing
+end
+
+"""
+    ext_event_live_count() -> Int
+
+Return the number of external event payloads currently live in `_EXT_EVENT_ARENA`.
+"""
+function ext_event_live_count()::Int
+    arena = _EXT_EVENT_ARENA
+    return lock(arena.lock) do
+        return length(arena.slots) - length(arena.free_list)
+    end
 end
 
 """
@@ -504,6 +564,18 @@ end
         return CustomUserEvent(Int(pe.zone_id), "", event_symbol(pe.sym_id), pe.time, nothing, pe.aux_float, nothing)
     end
     return _load_ext_event(pe.secondary_id)
+end
+
+"""
+    release_packed_event!(pe::PackedEvent) -> Nothing
+
+Release any external-event arena slot owned by `pe` (when `(pe.flags & 0x02) != 0x00`),
+allowing its payload to be garbage-collected and its slot to be safely recycled with an
+incremented generation tag. Zero-cost inline no-op for built-in inline events.
+"""
+@inline function release_packed_event!(pe::PackedEvent)::Nothing
+    (pe.flags & 0x02) == 0x00 && return nothing
+    return _release_ext_event!(pe.secondary_id)
 end
 
 struct CancellableEvent
