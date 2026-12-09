@@ -1,0 +1,44 @@
+# Changelog
+
+All notable changes to `SimCore.jl` will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [v0.3.0]
+
+### Breaking Changes
+- **Public API namespace cleanup (`public`):** Moved domain-specific types/helpers (`CrowdAgent`, `FluidParticle`, `CrowdObstacle`, `add_crowd_agent!`, `remove_crowd_agent!`, `add_fluid_particle!`, `add_obstacle!`, `get_crowd_agent`, `update_crowd_agent!`, `FluidSyncConfig`, `validate_fluid_sync_config`, `FluidSyncBuffers`, `reset_fluid_sync_buffers!`, `VerificationInvariantRecord`, `VerificationMilestoneRecord`), colliding geometry verbs (`width`, `height`, `center`), low-level `EV_*` enum tags, `OP_*` hook opcodes, and `CAP_*` / fluid hardware estimator helpers from `export` to non-exported `public` bindings (on Julia ≥ 1.11). They remain accessible via `SimCore.<symbol>` or explicit `using SimCore: <symbol>`.
+- **`SimTable` concrete column types:** `SimTable.data` now stores `Dict{Symbol, AbstractVector}` backed by concrete typed vectors (`Vector{Float64}`, `Vector{Int64}`, `Vector{Bool}`, `Vector{String}`) where uniform/declared, automatically promoting (`Int64 -> Float64`) or widening (`Vector{Any}`) on mixed writes; `get_col` now returns `::AbstractVector`.
+- **`SimWorld` domain store decoupling:** Moved `crowd_agents`, `fluid_particles`, and `obstacles` out of eager `SimWorld` fields into a lazily allocated `_LegacyDomainStore <: AbstractWorldExtension` (preserving `world.crowd_agents` property access seamlessly with zero overhead for pure DES simulations).
+
+### Added
+- **Modular `SimWorld` extensions:** Exported `AbstractWorldExtension`, `set_extension!`, `get_extension`, `get_extension!`, `has_extension`, and `delete_extension!`.
+- **Per-world `EventContext` isolation:** Added and exported `EventContext` and `consume_cancelled!`, scoping event ID generation, cancellation tracking, and external-event arenas onto each `SimWorld.event_ctx` (plus `next_event_id!(w)`, `cancel!(w, id)`, `is_cancelled(w, id)`).
+- **`Tables.jl` conformance on `SimTable`:** Implemented `Tables.istable`, `Tables.columnaccess`, `Tables.columns`, `Tables.getcolumn`, `Tables.columnnames`, and `Tables.schema`, plus constructor `SimTable(id, tbl)` for any `Tables.jl` source.
+- **Ecosystem verb alignment:** `SimCore.fit!` now extends `StatsAPI.fit!`; added non-colliding exported aliases `collector_value` (`value`) and `welch_update!` (`update!`).
+
+### Changed
+- Removed `CUDA` from `[extras]` / `[targets] test` so CPU-only `Pkg.test()` runs without downloading CUDA artifacts (optional GPU path in `test/runtests.jl` continues running automatically when `CUDA.jl` and a functional GPU are present).
+
+## [v0.2.1]
+
+### Fixed
+- **Unlimited External Event Storage (`events.jl`):** Replaced the fixed `131,072`-slot `_EXT_EVENT_RING` wrap-around buffer with a thread-safe, dynamically growable generational slot arena (`_ExtEventArena`) encoding `(gen << 32) | slot` into `PackedEvent.secondary_id`. Eliminates silent slot overwrites in long/large custom-event simulations and detects use-after-free reads with an explicit `ErrorException`.
+- Added and exported `release_packed_event!(pe)` (zero-cost inline no-op for built-in events; clears payload references and increments generation tags on external events).
+
+## [v0.2.0]
+
+### Added
+- Deterministic picosecond-quantized `EventKey` total ordering (`to_picoseconds`, `from_picoseconds`), `PackedEvent` inline payloads, and per-zone `Xoshiro` RNG streams (`enable_zone_rngs!`, `get_zone_rng`).
+- `ControlNetwork` (`LogicControlNode`, `TimeDelayNode`, `DeadbandNode`, `ActuatorBinding`, `FluidCommand`) and `SimTable` tabular data API (`parse_csv_table`, `table_to_csv`).
+- `HookContext`, `PortDirectory`, and `EntityKinematics` wiring primitives.
+- Multi-paradigm OS hardware probing and execution arbitration (`HardwareProfile`, `WorkloadProfile`, `arbitrate_execution_plan`, `LinuxProcProber`).
+- Cross-platform README quickstart verification (`test/test_readme_snippets.jl`) and Windows-safe `_read_file_into_buf!`.
+
+## [v0.1.0]
+
+### Added
+- Initial release with `SimClock`, `SimEvent` / `CancellableEvent`, `StatsPipeline` (Welford, $P^2$, Welch), `check_littles_law`, `batch_means_ci`, `replicate`, `replicate_parallel`, and optional `SimCoreGPUExt` via `AcceleratedKernels.jl`.

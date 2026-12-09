@@ -31,9 +31,9 @@ Pkg.add("SimCore")
 
 ---
 
-## Development Status (`v0.2.1`)
+## Development Status (`v0.3.0`)
 
-> **Notice:** `SimCore.jl` is at version `v0.2.1`. While all mathematical accumulators, deterministic ordering invariants, and test suites pass verification, APIs may refine prior to `v1.0.0`. Numerical bugs, edge cases, or documentation inaccuracies can be reported on [GitHub Issues](https://github.com/SouKot/SimCore.jl/issues).
+> **Notice:** `SimCore.jl` is at version `v0.3.0`. While all mathematical accumulators, deterministic ordering invariants, and test suites pass verification, APIs may refine prior to `v1.0.0`. Numerical bugs, edge cases, or documentation inaccuracies can be reported on [GitHub Issues](https://github.com/SouKot/SimCore.jl/issues).
 
 ---
 

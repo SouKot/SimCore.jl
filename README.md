@@ -85,8 +85,8 @@ println("Dispatched $(typeof(cev.inner)) at simulated time t = $t")
    - **$P^2$ Streaming Quantiles**: Five-marker piecewise-parabolic quantile estimation ($P_{50}$, $P_{95}$, $P_{99}$) in $O(1)$ space.
    - **Welch Warmup Detection**: Moving-average truncation of initialization bias via `WelchDetector`.
    - **Output Analysis**: `check_littles_law`, `batch_means_ci`, and multi-threaded `replicate_parallel`.
-3. **Control Networks, Tables & Hook Plumbing**:
-   - `ControlNetwork` (`LogicControlNode`, `TimeDelayNode`, `DeadbandNode`, `ActuatorBinding`), schema-typed `SimTable` (`parse_csv_table`, `table_to_csv`), and `HookContext` / `PortDirectory`.
+3. **Control Networks, Typed Tables & Hook Plumbing**:
+   - `ControlNetwork` (`LogicControlNode`, `TimeDelayNode`, `DeadbandNode`, `ActuatorBinding`), concrete-typed `SimTable` (`Tables.jl` interface, `parse_csv_table`, `table_to_csv`), modular `AbstractWorldExtension` slots on `SimWorld`, and `HookContext` / `PortDirectory`.
 4. **Hardware Arbitration & GPU Acceleration (`SimCoreGPUExt`)**:
    - `HardwareProfile`, `WorkloadProfile`, and `arbitrate_execution_plan` delineate sequential CPU event dispatch from parallel array reductions (`gpu_mean_var`, `gpu_histogram` via `AcceleratedKernels.jl`).
 
@@ -123,7 +123,7 @@ julia --project=. examples/03_littles_law_audit.jl
 
 ## Development Status, AI Disclosure & License
 
-`SimCore.jl` is currently in pre-`v1.0` development (`v0.2.1`). Public APIs may evolve based on community feedback; issue reports and analytical audit contributions are welcome via [GitHub Issues](https://github.com/SouKot/SimCore.jl/issues).
+`SimCore.jl` is currently in pre-`v1.0` development (`v0.3.0`). Public APIs may evolve based on community feedback; issue reports and analytical audit contributions are welcome via [GitHub Issues](https://github.com/SouKot/SimCore.jl/issues).
 
 Portions of this codebase were developed with AI pair-programming assistance under human engineering review and formal test verification in [`test/runtests.jl`](test/runtests.jl).
 

@@ -21,6 +21,18 @@ module SimCore
 using DataStructures: PriorityQueue, enqueue!, dequeue!, dequeue_pair!, peek, isempty
 using Random: AbstractRNG, Xoshiro
 using StaticArrays: SVector
+import StatsAPI: fit!
+import Tables
+
+# Mark API symbols `public` on Julia >= 1.11 without needing a Compat dep on 1.10
+macro _public(exs...)
+    syms = length(exs) == 1 && exs[1] isa Expr && exs[1].head === :tuple ? exs[1].args : collect(exs)
+    @static if VERSION >= v"1.11.0-DEV.469"
+        return esc(Expr(:public, syms...))
+    else
+        return nothing
+    end
+end
 
 # ── Source files (order matters: dependencies first) ─────────────────────────
 include("events.jl")
@@ -43,40 +55,40 @@ include("hardware_planner.jl")
 # ── Public API exports ────────────────────────────────────────────────────────
 
 # Events
-export SimEvent
+export SimEvent, EventContext
 export EntityArrival, ProcessComplete, ResourceFailure, ScheduledChange,
        TransferOut, NullEvent, CustomUserEvent,
        LoadingStart, LoadingComplete, UnloadingStart, UnloadingComplete
-export CancellableEvent, cancel!, next_event_id!, is_cancelled
-export EventKindTag, EV_NULL, EV_ENTITY_ARRIVAL, EV_PROCESS_COMPLETE, EV_TRANSFER_OUT,
-       EV_RESOURCE_FAILURE, EV_SCHEDULED_CHANGE, EV_LOADING_START, EV_LOADING_COMPLETE,
-       EV_UNLOADING_START, EV_UNLOADING_COMPLETE, EV_CUSTOM_USER, EV_EXTERNAL_EXT
+export CancellableEvent, cancel!, consume_cancelled!, next_event_id!, is_cancelled
 export PackedEvent, pack_event, unpack_event, release_packed_event!,
        intern_event_symbol, event_symbol
 export PICOSECONDS_PER_SEC, SEC_PER_PICOSECOND, to_picoseconds, from_picoseconds,
        EventKey, default_event_priority_eps, default_event_zone
 export enable_zone_rngs!, disable_zone_rngs!, get_zone_rng, next_zone_event_seq!
 
+@_public EventKindTag, EV_NULL, EV_ENTITY_ARRIVAL, EV_PROCESS_COMPLETE, EV_TRANSFER_OUT,
+        EV_RESOURCE_FAILURE, EV_SCHEDULED_CHANGE, EV_LOADING_START, EV_LOADING_COMPLETE,
+        EV_UNLOADING_START, EV_UNLOADING_COMPLETE, EV_CUSTOM_USER, EV_EXTERNAL_EXT
+
 # Clock
 export SimClock, throttle!, pause!, unpause!, set_speed!, step_once!, reset!,
        is_paused, sim_time
 
-# Components
-export DESAgent, CrowdAgent, FluidParticle, CrowdObstacle,
-       width, height, center
+# Components & Extensions (domain-specific types marked `public` to keep kernel namespace clean)
+export DESAgent, AbstractWorldExtension,
+       set_extension!, get_extension, get_extension!, has_extension, delete_extension!
+@_public CrowdAgent, FluidParticle, CrowdObstacle, width, height, center
 
-# Hybrid sync (Task 24 scaffolding & Phase P4 Fluid Sync)
+# Hybrid sync (Task 24 scaffolding; fluid-specific sync marked `public`)
 export HybridSyncConfig, ServiceZone, HybridSyncBuffers, HybridSyncState,
     AbstractSyncTransport, LocalSyncTransport,
-    validate_sync_config, reset_sync_buffers!, reset_sync_state!, sync_step!, mark_departure!,
-    FluidSyncConfig, validate_fluid_sync_config, FluidSyncBuffers, reset_fluid_sync_buffers!
+    validate_sync_config, reset_sync_buffers!, reset_sync_state!, sync_step!, mark_departure!
+@_public FluidSyncConfig, validate_fluid_sync_config, FluidSyncBuffers, reset_fluid_sync_buffers!
 
 # World & Kernel Hook Context
 export SimWorld, ZoneState, DirectEntityTable, new_entity_id!,
        add_des_agent!, remove_des_agent!,
-       add_crowd_agent!, remove_crowd_agent!,
-       add_fluid_particle!, add_obstacle!, remove_entity!,
-       get_des_agent, get_crowd_agent, update_crowd_agent!,
+       remove_entity!, get_des_agent,
        add_zone!, get_zone, get_zone_or_nothing, entity_count,
        get_zone_stats_fast, get_system_zone_stats_fast, record_first_entry_time!,
        EntityHandle, INVALID_HANDLE, EntityKinematics, kinematics_distance, kinematics_progress,
@@ -90,9 +102,12 @@ export SimWorld, ZoneState, DirectEntityTable, new_entity_id!,
        get_table, get_row, get_row_by_key, get_col, get_cell, set_cell!, add_row!,
        to_matrix, find_rows, find_first, get_next_scheduled_row,
        parse_csv_table, table_to_csv,
-       # Wave 3: OpCodes & Kernel Stores
-       OP_SET_FLOW_OVERRIDE, OP_TRIGGER_BOUNDARY_EVENT, OP_SET_AGENT_FLAG, OP_SET_AGENT_TRAIT, OP_SIGNAL_PULSE,
-       ResourcePool, ShiftWindow, ShiftSchedule, VerificationInvariantRecord, VerificationMilestoneRecord
+       ResourcePool, ShiftWindow, ShiftSchedule
+
+@_public add_crowd_agent!, remove_crowd_agent!, add_fluid_particle!, add_obstacle!,
+        get_crowd_agent, update_crowd_agent!,
+        OP_SET_FLOW_OVERRIDE, OP_TRIGGER_BOUNDARY_EVENT, OP_SET_AGENT_FLAG, OP_SET_AGENT_TRAIT, OP_SIGNAL_PULSE,
+        VerificationInvariantRecord, VerificationMilestoneRecord
 
 # Legacy stats (SimStats — retained for backward compatibility)
 export SimStats, record_arrival!, record_departure!, record_queue_length!,
@@ -101,7 +116,7 @@ export SimStats, record_arrival!, record_departure!, record_queue_length!,
        utilization, blocking_probability
 
 # ── Sprint 4I: Warmup ─────────────────────────────────────────────────────────
-export WelchDetector, update!, warmup_complete
+export WelchDetector, update!, welch_update!, warmup_complete
 export WarmupMode, WARMUP_AUTO, WARMUP_NONE, WARMUP_FIXED, WARMUP_IMMEDIATE
 export WarmupPolicy, tick_warmup!
 
@@ -109,7 +124,7 @@ export WarmupPolicy, tick_warmup!
 export AbstractCollector
 export MeanCollector, WeightedMeanCollector, P2QuantileCollector
 export ExtremaCollector, CounterCollector
-export fit!, value, reset!
+export fit!, value, collector_value, reset!
 
 # ── Sprint 4I: Pipeline ───────────────────────────────────────────────────────
 export StatsPipeline, add_collector!, reset!, reset_delta!
@@ -122,9 +137,13 @@ export check_littles_law, batch_means_ci, replicate, replicate_parallel
 export gpu_mean_var, gpu_histogram
 
 # ── Phase 4, 3A & 3B: Hardware Assessment & Multi-Paradigm Resource Arbitrator ──
-export CAP_ZONE_HOOKS, CAP_HYBRID_ABM_SYNC, CAP_FAILURES, CAP_FORK_JOIN,
-       CAP_NON_FIFO, CAP_DYNAMIC_ROUTING, CAP_CUSTOM_PROCESS,
-       CAP_INDEXING_CONVEYOR, CAP_UNSUPPORTED_ARRIVAL, CAP_ERS_RUNTIME_UNAVAILABLE
+@_public CAP_ZONE_HOOKS, CAP_HYBRID_ABM_SYNC, CAP_FAILURES, CAP_FORK_JOIN,
+        CAP_NON_FIFO, CAP_DYNAMIC_ROUTING, CAP_CUSTOM_PROCESS,
+        CAP_INDEXING_CONVEYOR, CAP_UNSUPPORTED_ARRIVAL, CAP_ERS_RUNTIME_UNAVAILABLE,
+        apply_core_hysteresis,
+        estimate_fluid_memory_bytes, estimate_abm_memory_bytes,
+        estimate_des_ram_bytes, estimate_host_ram_bytes,
+        estimate_fluid_step_cost_us, select_optimal_cpu_fluid_threads
 export AbstractHardwareProber, OSCapacitySample,
        LinuxProcProber, FallbackHardwareProber, MockHardwareProber,
        default_hardware_prober, probe_unused_capacity!, probe_unused_cpu_cores,
@@ -133,10 +152,7 @@ export AbstractHardwareProber, OSCapacitySample,
        calibrate_cpu_roofline, probe_hardware,
        EngineCapabilities, engine_capabilities, backend_supports_workload, unsupported_capabilities,
        WorkloadProfile, update_workload_profile,
-       ExecutionOverrides, ExecutionPlan, apply_core_hysteresis,
-       estimate_fluid_memory_bytes, estimate_abm_memory_bytes,
-       estimate_des_ram_bytes, estimate_host_ram_bytes,
-       estimate_fluid_step_cost_us, select_optimal_cpu_fluid_threads,
+       ExecutionOverrides, ExecutionPlan,
        arbitrate_execution_plan, execution_plan_to_dict
 
 # ── Sub-Phase 4C: Composable Control Network & Fluid Command Queue ───────────

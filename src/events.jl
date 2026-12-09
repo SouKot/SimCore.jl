@@ -8,17 +8,6 @@ in SimDES without any if/elseif chains.
 Design ref: §7.11 (Event Handler Pattern), §7.12 (Cancel Support)
 """
 
-# ── Global event ID counter ────────────────────────────────────────────────────
-
-const _event_id_counter = Threads.Atomic{UInt64}(0)
-
-"""
-    next_event_id!() -> UInt64
-
-Thread-safe monotonically increasing event ID.
-"""
-next_event_id!() = Threads.atomic_add!(_event_id_counter, UInt64(1)) + UInt64(1)
-
 # ── Abstract base ─────────────────────────────────────────────────────────────
 
 """
@@ -29,6 +18,43 @@ Each concrete subtype is dispatched by `SimDES.dispatch!` via Julia multiple dis
 Industry-specific events should subtype the generic events below.
 """
 abstract type SimEvent end
+
+# ── Per-world / per-run EventContext ─────────────────────────────────────────
+
+mutable struct _ExtEventArena
+    lock      :: ReentrantLock
+    slots     :: Vector{SimEvent}
+    gens      :: Vector{UInt32}
+    free_list :: Vector{UInt32}
+end
+
+_ExtEventArena() = _ExtEventArena(ReentrantLock(), SimEvent[], UInt32[], UInt32[])
+
+"""
+    EventContext()
+
+Scoped event identity, cancellation, and external-event arena state. Attaching an
+`EventContext` per `SimWorld` (or simulation run) isolates parallel replications from
+global locks and cross-run ID collisions while defaulting cleanly when omitted.
+"""
+mutable struct EventContext
+    next_id     :: Threads.Atomic{UInt64}
+    cancel_lock :: ReentrantLock
+    cancelled   :: Set{UInt64}
+    ext_arena   :: _ExtEventArena
+end
+
+EventContext() = EventContext(Threads.Atomic{UInt64}(0), ReentrantLock(), Set{UInt64}(), _ExtEventArena())
+
+const _DEFAULT_EVENT_CTX = EventContext()
+
+"""
+    next_event_id!([ctx::EventContext]) -> UInt64
+
+Thread-safe monotonically increasing event ID (defaults to the global kernel `EventContext`).
+"""
+@inline next_event_id!(ctx::EventContext) = Threads.atomic_add!(ctx.next_id, UInt64(1)) + UInt64(1)
+@inline next_event_id!() = next_event_id!(_DEFAULT_EVENT_CTX)
 
 # ── Generic events (industry-agnostic) ────────────────────────────────────────
 
@@ -263,47 +289,42 @@ CustomUserEvent(zone_id::Int, element_id::String, tag::Symbol, time::Float64;
 # ── Cancellable event wrapper ──────────────────────────────────────────────────
 
 """
-The set of cancelled event IDs. Events with IDs in this set are
-skipped by `safe_dequeue!` in SimDES.
-"""
-const _cancelled_events = Set{UInt64}()
-const _cancel_lock      = ReentrantLock()
+    cancel!([ctx::EventContext,] id::UInt64)
 
-"""
-    cancel!(id::UInt64)
-
-Mark an event as cancelled in the **global** cancellation set. The event will be
-silently skipped the next time `safe_dequeue!` encounters it.
-Thread-safe (uses `ReentrantLock`).
+Mark event `id` as cancelled in `ctx` (or the default kernel `EventContext` when omitted).
+Thread-safe (uses `ctx.cancel_lock`).
 
 > **Note for SimDES users**: prefer `cancel!(fel::FutureEventList, id)` instead.
-> It uses a per-FEL `Set{UInt64}` with no lock — faster in Tier 1 and correct in Tier 2
-> where each LP owns its own FEL. This global version is kept for SimCore-level testing.
+> It uses a per-FEL `Set{UInt64}` with no lock.
 """
-function cancel!(id::UInt64)
-    lock(_cancel_lock) do
-        push!(_cancelled_events, id)
+function cancel!(ctx::EventContext, id::UInt64)
+    lock(ctx.cancel_lock) do
+        push!(ctx.cancelled, id)
     end
+    return nothing
 end
+cancel!(id::UInt64) = cancel!(_DEFAULT_EVENT_CTX, id)
 
 """
-    is_cancelled(id::UInt64) -> Bool
+    is_cancelled([ctx::EventContext,] id::UInt64) -> Bool
 
-Check if an event ID has been cancelled.
+Check if event `id` has been cancelled in `ctx`.
 """
-is_cancelled(id::UInt64) = lock(_cancel_lock) do
-    id in _cancelled_events
+is_cancelled(ctx::EventContext, id::UInt64) = lock(ctx.cancel_lock) do
+    id in ctx.cancelled
 end
+is_cancelled(id::UInt64) = is_cancelled(_DEFAULT_EVENT_CTX, id)
 
 """
-    _consume_cancelled!(id::UInt64)
+    consume_cancelled!([ctx::EventContext,] id::UInt64)
 
-Remove a cancelled event from the set after it has been skipped.
-Called internally by `safe_dequeue!`.
+Remove cancelled event `id` from `ctx.cancelled` after it has been skipped.
 """
-_consume_cancelled!(id::UInt64) = lock(_cancel_lock) do
-    delete!(_cancelled_events, id)
+consume_cancelled!(ctx::EventContext, id::UInt64) = lock(ctx.cancel_lock) do
+    delete!(ctx.cancelled, id)
+    return nothing
 end
+_consume_cancelled!(id::UInt64) = consume_cancelled!(_DEFAULT_EVENT_CTX, id)
 
 """
     CancellableEvent
@@ -368,26 +389,12 @@ end
     end
 end
 
-mutable struct _ExtEventArena
-    lock      :: ReentrantLock
-    slots     :: Vector{SimEvent}
-    gens      :: Vector{UInt32}
-    free_list :: Vector{UInt32}
-end
-
-const _EXT_EVENT_ARENA = _ExtEventArena(
-    ReentrantLock(),
-    SimEvent[],
-    UInt32[],
-    UInt32[],
-)
-
 @inline function _encode_ext_handle(slot::UInt32, gen::UInt32)::UInt64
     return (UInt64(gen) << 32) | UInt64(slot)
 end
 
-function _store_ext_event(ev::SimEvent)::UInt64
-    arena = _EXT_EVENT_ARENA
+function _store_ext_event(ctx::EventContext, ev::SimEvent)::UInt64
+    arena = ctx.ext_arena
     return lock(arena.lock) do
         if !isempty(arena.free_list)
             slot = pop!(arena.free_list)
@@ -402,11 +409,12 @@ function _store_ext_event(ev::SimEvent)::UInt64
         end
     end
 end
+@inline _store_ext_event(ev::SimEvent)::UInt64 = _store_ext_event(_DEFAULT_EVENT_CTX, ev)
 
-function _load_ext_event(handle::UInt64)::SimEvent
+function _load_ext_event(ctx::EventContext, handle::UInt64)::SimEvent
     slot = Int(handle & UInt64(0xFFFFFFFF))
     gen  = UInt32(handle >> 32)
-    arena = _EXT_EVENT_ARENA
+    arena = ctx.ext_arena
     return lock(arena.lock) do
         if slot < 1 || slot > length(arena.slots) || @inbounds(arena.gens[slot]) != gen || gen == UInt32(0)
             throw(ErrorException("SimCore: invalid or already-released external event handle (slot=$slot, gen=$gen)"))
@@ -414,12 +422,13 @@ function _load_ext_event(handle::UInt64)::SimEvent
         return @inbounds arena.slots[slot]
     end
 end
+@inline _load_ext_event(handle::UInt64)::SimEvent = _load_ext_event(_DEFAULT_EVENT_CTX, handle)
 
-function _release_ext_event!(handle::UInt64)::Nothing
+function _release_ext_event!(ctx::EventContext, handle::UInt64)::Nothing
     slot = Int(handle & UInt64(0xFFFFFFFF))
     gen  = UInt32(handle >> 32)
     gen == UInt32(0) && return nothing
-    arena = _EXT_EVENT_ARENA
+    arena = ctx.ext_arena
     lock(arena.lock) do
         if slot >= 1 && slot <= length(arena.slots) && @inbounds(arena.gens[slot]) == gen
             @inbounds arena.slots[slot] = NullEvent()
@@ -430,18 +439,20 @@ function _release_ext_event!(handle::UInt64)::Nothing
     end
     return nothing
 end
+@inline _release_ext_event!(handle::UInt64)::Nothing = _release_ext_event!(_DEFAULT_EVENT_CTX, handle)
 
 """
-    ext_event_live_count() -> Int
+    ext_event_live_count([ctx::EventContext]) -> Int
 
-Return the number of external event payloads currently live in `_EXT_EVENT_ARENA`.
+Return the number of external event payloads currently live in `ctx`'s arena.
 """
-function ext_event_live_count()::Int
-    arena = _EXT_EVENT_ARENA
+function ext_event_live_count(ctx::EventContext)::Int
+    arena = ctx.ext_arena
     return lock(arena.lock) do
         return length(arena.slots) - length(arena.free_list)
     end
 end
+ext_event_live_count()::Int = ext_event_live_count(_DEFAULT_EVENT_CTX)
 
 """
     PackedEvent
@@ -490,19 +501,30 @@ function pack_event end
     UInt64(0), UInt64(0), ev.time, Float64(ev.severity),
 )
 
-@inline function pack_event(ev::ScheduledChange{S})::PackedEvent where {S}
+@inline function pack_event(ctx::EventContext, ev::ScheduledChange{S})::PackedEvent where {S}
     if S isa Symbol
         return PackedEvent(
             EV_SCHEDULED_CHANGE, 0x00, 0x0000, Int32(ev.zone_id), Int32(-20), intern_event_symbol(S),
             UInt64(0), UInt64(0), ev.time, 0.0,
         )
     end
-    slot = _store_ext_event(ev)
+    slot = _store_ext_event(ctx, ev)
     return PackedEvent(
         EV_EXTERNAL_EXT, 0x02, 0x0000, Int32(ev.zone_id), Int32(-20), UInt32(0),
         UInt64(0), slot, ev.time, 0.0,
     )
 end
+@inline pack_event(ev::ScheduledChange{S}) where {S} = pack_event(_DEFAULT_EVENT_CTX, ev)
+
+@inline pack_event(::EventContext, ev::NullEvent) = pack_event(ev)
+@inline pack_event(::EventContext, ev::EntityArrival) = pack_event(ev)
+@inline pack_event(::EventContext, ev::ProcessComplete) = pack_event(ev)
+@inline pack_event(::EventContext, ev::TransferOut) = pack_event(ev)
+@inline pack_event(::EventContext, ev::ResourceFailure) = pack_event(ev)
+@inline pack_event(::EventContext, ev::LoadingStart) = pack_event(ev)
+@inline pack_event(::EventContext, ev::LoadingComplete) = pack_event(ev)
+@inline pack_event(::EventContext, ev::UnloadingStart) = pack_event(ev)
+@inline pack_event(::EventContext, ev::UnloadingComplete) = pack_event(ev)
 
 @inline pack_event(ev::LoadingStart)::PackedEvent = PackedEvent(
     EV_LOADING_START, 0x00, 0x0000, Int32(ev.station_id), Int32(0), UInt32(0),
@@ -524,7 +546,7 @@ end
     ev.item_id, ev.carrier_id, ev.time, 0.0,
 )
 
-@inline function pack_event(ev::CustomUserEvent)::PackedEvent
+@inline function pack_event(ctx::EventContext, ev::CustomUserEvent)::PackedEvent
     sym_id = intern_event_symbol(ev.tag)
     if isempty(ev.element_id) && ev.payload === nothing && ev.callback === nothing
         return PackedEvent(
@@ -532,14 +554,15 @@ end
             UInt64(0), UInt64(0), ev.time, ev.interval,
         )
     end
-    slot = _store_ext_event(ev)
+    slot = _store_ext_event(ctx, ev)
     return PackedEvent(
         EV_CUSTOM_USER, 0x02, 0x0000, Int32(ev.zone_id), Int32(0), sym_id,
         UInt64(0), slot, ev.time, ev.interval,
     )
 end
+@inline pack_event(ev::CustomUserEvent) = pack_event(_DEFAULT_EVENT_CTX, ev)
 
-@inline function unpack_event(pe::PackedEvent)::SimEvent
+@inline function unpack_event(ctx::EventContext, pe::PackedEvent)::SimEvent
     k = pe.kind
     k === EV_ENTITY_ARRIVAL && return EntityArrival(pe.entity_id, Int(pe.zone_id), pe.time, Int(pe.priority), (pe.flags & 0x01) != 0x00)
     k === EV_PROCESS_COMPLETE && return ProcessComplete(pe.entity_id, Int(pe.zone_id), pe.time)
@@ -560,23 +583,25 @@ end
     k === EV_UNLOADING_START && return UnloadingStart(pe.secondary_id, pe.entity_id, Int(pe.zone_id), pe.time, pe.aux_float)
     k === EV_UNLOADING_COMPLETE && return UnloadingComplete(pe.secondary_id, pe.entity_id, Int(pe.zone_id), pe.time)
     if k === EV_CUSTOM_USER
-        (pe.flags & 0x02) != 0x00 && return _load_ext_event(pe.secondary_id)
+        (pe.flags & 0x02) != 0x00 && return _load_ext_event(ctx, pe.secondary_id)
         return CustomUserEvent(Int(pe.zone_id), "", event_symbol(pe.sym_id), pe.time, nothing, pe.aux_float, nothing)
     end
-    return _load_ext_event(pe.secondary_id)
+    return _load_ext_event(ctx, pe.secondary_id)
 end
+@inline unpack_event(pe::PackedEvent)::SimEvent = unpack_event(_DEFAULT_EVENT_CTX, pe)
 
 """
-    release_packed_event!(pe::PackedEvent) -> Nothing
+    release_packed_event!([ctx::EventContext,] pe::PackedEvent) -> Nothing
 
 Release any external-event arena slot owned by `pe` (when `(pe.flags & 0x02) != 0x00`),
 allowing its payload to be garbage-collected and its slot to be safely recycled with an
 incremented generation tag. Zero-cost inline no-op for built-in inline events.
 """
-@inline function release_packed_event!(pe::PackedEvent)::Nothing
+@inline function release_packed_event!(ctx::EventContext, pe::PackedEvent)::Nothing
     (pe.flags & 0x02) == 0x00 && return nothing
-    return _release_ext_event!(pe.secondary_id)
+    return _release_ext_event!(ctx, pe.secondary_id)
 end
+@inline release_packed_event!(pe::PackedEvent)::Nothing = release_packed_event!(_DEFAULT_EVENT_CTX, pe)
 
 struct CancellableEvent
     id     :: UInt64
@@ -585,16 +610,20 @@ struct CancellableEvent
 end
 
 """
-    CancellableEvent(event, time) -> CancellableEvent
+    CancellableEvent([ctx::EventContext,] event, time) -> CancellableEvent
 
 Create a cancellable event with an auto-assigned unique ID.
 """
 @inline CancellableEvent(id::Integer, ev::SimEvent, time::Real) =
     CancellableEvent(UInt64(id), pack_event(ev), Float64(time))
+@inline CancellableEvent(ctx::EventContext, ev::SimEvent, time::Real) =
+    CancellableEvent(next_event_id!(ctx), pack_event(ctx, ev), Float64(time))
+@inline CancellableEvent(ctx::EventContext, pe::PackedEvent, time::Real) =
+    CancellableEvent(next_event_id!(ctx), pe, Float64(time))
 @inline CancellableEvent(ev::SimEvent, time::Real) =
-    CancellableEvent(next_event_id!(), pack_event(ev), Float64(time))
+    CancellableEvent(_DEFAULT_EVENT_CTX, ev, time)
 @inline CancellableEvent(pe::PackedEvent, time::Real) =
-    CancellableEvent(next_event_id!(), pe, Float64(time))
+    CancellableEvent(_DEFAULT_EVENT_CTX, pe, time)
 
 @inline function Base.getproperty(cev::CancellableEvent, s::Symbol)
     s === :inner && return unpack_event(getfield(cev, :packed))

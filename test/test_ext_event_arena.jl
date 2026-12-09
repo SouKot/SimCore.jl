@@ -54,9 +54,9 @@ end
         @test SimCore.ext_event_live_count() == baseline
 
         # Subsequent allocations reuse free slots without growing capacity
-        cap_before = length(SimCore._EXT_EVENT_ARENA.slots)
+        cap_before = length(SimCore._DEFAULT_EVENT_CTX.ext_arena.slots)
         reused = [pack_event(_ArenaCustomEvent(k, :reuse, 1.0)) for k in 1:1_000]
-        @test length(SimCore._EXT_EVENT_ARENA.slots) == cap_before
+        @test length(SimCore._DEFAULT_EVENT_CTX.ext_arena.slots) == cap_before
         for pe in reused
             release_packed_event!(pe)
         end

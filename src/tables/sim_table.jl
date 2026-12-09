@@ -19,14 +19,15 @@ end
     SimTable
 
 General-purpose, column-oriented in-memory table for DES/ABM simulation parameters,
-schedules, timetables, and matrices.
+schedules, timetables, and matrices. Stores concrete typed column vectors when known or
+inferred (`Float64`, `Int64`, `Bool`, `String`) and implements the `Tables.jl` interface.
 """
 mutable struct SimTable
     id::String
     name::String
     columns::Vector{Symbol}
     col_types::Dict{Symbol, DataType}
-    data::Dict{Symbol, Vector{Any}}
+    data::Dict{Symbol, AbstractVector}
     primary_key::Union{Nothing, Symbol}
     key_index::Dict{Any, Int}
     version::Int
@@ -34,21 +35,144 @@ end
 
 function SimTable(
     id::String,
+    name::String,
+    columns::Vector{Symbol},
+    col_types::Dict{Symbol, DataType},
+    data::AbstractDict{Symbol, <:AbstractVector},
+    primary_key::Union{Nothing, Symbol},
+    key_index::Dict{Any, Int},
+    version::Int,
+)
+    typed_data = Dict{Symbol, AbstractVector}()
+    for (k, v) in data
+        typed_data[k] = v
+    end
+    return SimTable(id, name, columns, col_types, typed_data, primary_key, key_index, version)
+end
+
+function _make_typed_col(T::DataType)::AbstractVector
+    T === Float64 && return Float64[]
+    T === Int64   && return Int64[]
+    T === Bool    && return Bool[]
+    T === String  && return String[]
+    return Any[]
+end
+
+function _infer_col_eltype(vals::AbstractVector)::DataType
+    isempty(vals) && return Any
+    has_int = false
+    has_flt = false
+    has_bool = false
+    has_str = false
+    has_other = false
+    for v in vals
+        if v isa Bool
+            has_bool = true
+        elseif v isa Int64 || v isa Int32
+            has_int = true
+        elseif v isa Float64 || v isa Float32
+            has_flt = true
+        elseif v isa String
+            has_str = true
+        else
+            has_other = true
+        end
+    end
+    has_other && return Any
+    n_kinds = Int(has_bool) + Int(has_int || has_flt) + Int(has_str)
+    n_kinds != 1 && return Any
+    has_bool && return Bool
+    has_str  && return String
+    has_flt  && return Float64
+    return Int64
+end
+
+function _narrow_col(vals::AbstractVector)::AbstractVector
+    T = _infer_col_eltype(vals)
+    T === Float64 && return Float64[Float64(v) for v in vals]
+    T === Int64   && return Int64[Int64(v) for v in vals]
+    T === Bool    && return Bool[Bool(v) for v in vals]
+    T === String  && return String[String(v) for v in vals]
+    return vals isa Vector{Any} ? vals : Any[v for v in vals]
+end
+
+function _push_typed_cell!(tab::SimTable, col::Symbol, val)
+    col_vec = tab.data[col]
+    et = eltype(col_vec)
+    if val isa et
+        push!(col_vec, val)
+        return nothing
+    elseif col_vec isa Vector{Float64} && val isa Integer && !(val isa Bool)
+        push!(col_vec, Float64(val))
+        return nothing
+    elseif col_vec isa Vector{Int64} && val isa AbstractFloat
+        promoted = Float64[Float64(x) for x in col_vec]
+        push!(promoted, Float64(val))
+        tab.data[col] = promoted
+        tab.col_types[col] = Float64
+        return nothing
+    else
+        widened = Any[x for x in col_vec]
+        push!(widened, val)
+        tab.data[col] = widened
+        tab.col_types[col] = Any
+        return nothing
+    end
+end
+
+function _set_typed_cell!(tab::SimTable, row_idx::Int, col::Symbol, val)
+    col_vec = get_col(tab, col)
+    @boundscheck if row_idx < 1 || row_idx > length(col_vec)
+        throw(BoundsError(tab, (row_idx, col)))
+    end
+    et = eltype(col_vec)
+    if val isa et
+        col_vec[row_idx] = val
+        return val
+    elseif col_vec isa Vector{Float64} && val isa Integer && !(val isa Bool)
+        col_vec[row_idx] = Float64(val)
+        return val
+    elseif col_vec isa Vector{Int64} && val isa AbstractFloat
+        promoted = Float64[Float64(x) for x in col_vec]
+        promoted[row_idx] = Float64(val)
+        tab.data[col] = promoted
+        tab.col_types[col] = Float64
+        return val
+    else
+        widened = Any[x for x in col_vec]
+        widened[row_idx] = val
+        tab.data[col] = widened
+        tab.col_types[col] = Any
+        return val
+    end
+end
+
+function SimTable(
+    id::String,
     name::String = id;
     columns::Vector{Symbol} = Symbol[],
     col_types::Dict{Symbol, DataType} = Dict{Symbol, DataType}(),
-    data::Dict{Symbol, Vector{Any}} = Dict{Symbol, Vector{Any}}(),
+    data::AbstractDict{Symbol, <:AbstractVector} = Dict{Symbol, AbstractVector}(),
     primary_key::Union{Nothing, Symbol} = nothing
 )
+    typed_data = Dict{Symbol, AbstractVector}()
     for col in columns
         if !haskey(col_types, col)
-            col_types[col] = Any
+            if haskey(data, col)
+                et = eltype(data[col])
+                col_types[col] = et === Any ? _infer_col_eltype(data[col]) : (et isa DataType ? et : Any)
+            else
+                col_types[col] = Any
+            end
         end
-        if !haskey(data, col)
-            data[col] = Any[]
+        if haskey(data, col)
+            raw_v = data[col]
+            typed_data[col] = eltype(raw_v) === Any ? _narrow_col(raw_v) : copy(raw_v)
+        else
+            typed_data[col] = _make_typed_col(col_types[col])
         end
     end
-    tab = SimTable(id, name, columns, col_types, data, primary_key, Dict{Any, Int}(), 1)
+    tab = SimTable(id, name, columns, col_types, typed_data, primary_key, Dict{Any, Int}(), 1)
     rebuild_key_index!(tab)
     return tab
 end
@@ -62,7 +186,7 @@ function SimTable(
 )
     cols = Symbol[]
     col_types = Dict{Symbol, DataType}()
-    data = Dict{Symbol, Vector{Any}}()
+    data = Dict{Symbol, AbstractVector}()
 
     for c_def in raw_cols
         if c_def isa AbstractDict
@@ -74,7 +198,7 @@ function SimTable(
                      t_str == "string" ? String : Any
             push!(cols, c_sym)
             col_types[c_sym] = c_type
-            data[c_sym] = Any[]
+            data[c_sym] = _make_typed_col(c_type)
         else
             c_sym = Symbol(c_def)
             push!(cols, c_sym)
@@ -100,7 +224,39 @@ function SimTable(
             add_row!(tab, r)
         end
     end
+    for c in cols
+        if tab.col_types[c] === Any && !isempty(tab.data[c])
+            narrowed = _narrow_col(tab.data[c])
+            if !(narrowed === tab.data[c])
+                tab.data[c] = narrowed
+                et_n = eltype(narrowed)
+                tab.col_types[c] = et_n isa DataType ? et_n : Any
+            end
+        end
+    end
     return tab
+end
+
+function SimTable(
+    id::String,
+    src;
+    name::String = id,
+    primary_key::Union{Nothing, Symbol, AbstractString} = nothing,
+)
+    Tables.istable(src) || throw(ArgumentError("SimTable: expected a Tables.jl compatible source, got $(typeof(src))"))
+    ct = Tables.columntable(src)
+    cols = collect(propertynames(ct))
+    col_types = Dict{Symbol, DataType}()
+    data = Dict{Symbol, AbstractVector}()
+    for c in cols
+        raw_v = collect(getproperty(ct, c))
+        typed_v = eltype(raw_v) === Any ? _narrow_col(raw_v) : raw_v
+        data[c] = typed_v
+        et_t = eltype(typed_v)
+        col_types[c] = et_t isa DataType ? et_t : Any
+    end
+    pk_sym = (primary_key === nothing || isempty(string(primary_key))) ? nothing : Symbol(primary_key)
+    return SimTable(id, name; columns = cols, col_types = col_types, data = data, primary_key = pk_sym)
 end
 
 """
@@ -115,7 +271,7 @@ get_table(tables::AbstractDict, table_id::Symbol) = tables[String(table_id)]
 function Base.copy(tab::SimTable)
     new_cols = copy(tab.columns)
     new_types = copy(tab.col_types)
-    new_data = Dict{Symbol, Vector{Any}}(k => copy(v) for (k, v) in tab.data)
+    new_data = Dict{Symbol, AbstractVector}(k => copy(v) for (k, v) in tab.data)
     new_idx = copy(tab.key_index)
     return SimTable(tab.id, tab.name, new_cols, new_types, new_data, tab.primary_key, new_idx, tab.version)
 end
@@ -209,11 +365,11 @@ O(1) primary-key lookup returning the matching `SimTableRow`, or `nothing` if no
 end
 
 """
-    get_col(tab::SimTable, col::Union{Symbol, AbstractString, Int}) -> Vector{Any}
+    get_col(tab::SimTable, col::Union{Symbol, AbstractString, Int}) -> AbstractVector
 
 Returns the column vector for `col`.
 """
-@inline function get_col(tab::SimTable, col::Symbol)::Vector{Any}
+@inline function get_col(tab::SimTable, col::Symbol)::AbstractVector
     if !haskey(tab.data, col)
         throw(KeyError(col))
     end
@@ -243,11 +399,7 @@ end
 Mutates the cell at `(row_idx, col)` in-place, bumping `tab.version` and updating primary key index if needed.
 """
 @inline function set_cell!(tab::SimTable, row_idx::Int, col::Symbol, val)
-    col_vec = get_col(tab, col)
-    @boundscheck if row_idx < 1 || row_idx > length(col_vec)
-        throw(BoundsError(tab, (row_idx, col)))
-    end
-    col_vec[row_idx] = val
+    _set_typed_cell!(tab, row_idx, col, val)
     tab.version += 1
     if tab.primary_key === col
         rebuild_key_index!(tab)
@@ -267,7 +419,7 @@ function add_row!(tab::SimTable, row_vals::AbstractVector)
         throw(DimensionMismatch("Expected $(length(tab.columns)) values, got $(length(row_vals))"))
     end
     for (j, col) in enumerate(tab.columns)
-        push!(tab.data[col], row_vals[j])
+        _push_typed_cell!(tab, col, row_vals[j])
     end
     tab.version += 1
     rebuild_key_index!(tab)
@@ -281,7 +433,7 @@ function add_row!(tab::SimTable, row_dict::Union{AbstractDict, NamedTuple})
         else
             haskey(row_dict, col) ? row_dict[col] : get(row_dict, string(col), nothing)
         end
-        push!(tab.data[col], val)
+        _push_typed_cell!(tab, col, val)
     end
     tab.version += 1
     rebuild_key_index!(tab)
@@ -311,8 +463,8 @@ function Base.getindex(
     else
         Symbol[c isa Int ? tab.columns[c] : Symbol(c) for c in c_sel]
     end
-    sub_types = Dict{Symbol, DataType}(c => get(tab.col_types, c, Any) for c in cols)
-    sub_data = Dict{Symbol, Vector{Any}}(c => Any[tab.data[c][r] for r in rows] for c in cols)
+    sub_data = Dict{Symbol, AbstractVector}(c => tab.data[c][rows] for c in cols)
+    sub_types = Dict{Symbol, DataType}(c => (let et = eltype(sub_data[c]); et isa DataType ? et : get(tab.col_types, c, Any) end) for c in cols)
     pk = (tab.primary_key !== nothing && tab.primary_key in cols) ? tab.primary_key : nothing
     return SimTable(tab.id * "_slice", tab.name, cols, sub_types, sub_data, pk)
 end
@@ -465,3 +617,13 @@ function table_to_csv(tab::SimTable)::String
     end
     return String(take!(io))
 end
+
+# ── Tables.jl Column Interface ─────────────────────────────────────────────────
+
+Tables.istable(::Type{SimTable}) = true
+Tables.columnaccess(::Type{SimTable}) = true
+Tables.columns(tab::SimTable) = tab
+Tables.getcolumn(tab::SimTable, nm::Symbol) = tab.data[nm]
+Tables.getcolumn(tab::SimTable, i::Int) = tab.data[tab.columns[i]]
+Tables.columnnames(tab::SimTable) = tab.columns
+Tables.schema(tab::SimTable) = Tables.Schema(tab.columns, [eltype(tab.data[c]) for c in tab.columns])

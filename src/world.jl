@@ -531,20 +531,38 @@ mutable struct VerificationMilestoneRecord
 end
 
 """
+    AbstractWorldExtension
+
+Abstract supertype for modular domain extensions stored inside `SimWorld.extensions`.
+Allows downstream packages and extensions to attach
+typed state without bloating or breaking the core `SimWorld` kernel layout.
+"""
+abstract type AbstractWorldExtension end
+
+struct _LegacyDomainStore <: AbstractWorldExtension
+    crowd_agents    :: Dict{UInt64, CrowdAgent}
+    fluid_particles :: Dict{UInt64, FluidParticle}
+    obstacles       :: Dict{UInt64, CrowdObstacle}
+end
+_LegacyDomainStore() = _LegacyDomainStore(
+    Dict{UInt64, CrowdAgent}(),
+    Dict{UInt64, FluidParticle}(),
+    Dict{UInt64, CrowdObstacle}(),
+)
+
+"""
     SimWorld
 
 The simulation world — holds all entity state for a single simulation run.
 
 Uses `DirectEntityTable` and dense zone vectors (`zone_states_vec`, `zone_stats_vec`,
 `zone_rngs_vec`, `zone_event_seqs_vec`, `zone_entity_seqs_vec`) for O(1) array-indexed
-hot paths while preserving full `AbstractDict` and `zone_states`/`zone_stats` compatibility.
+hot paths, an isolated `event_ctx::EventContext`, and typed `extensions` slots
+(`AbstractWorldExtension`) for modular domain extensions.
 """
 mutable struct SimWorld
     _next_entity_id        :: Threads.Atomic{UInt64}
     des_agents             :: DirectEntityTable{DESAgent}
-    crowd_agents           :: Dict{UInt64, CrowdAgent}
-    fluid_particles        :: Dict{UInt64, FluidParticle}
-    obstacles              :: Dict{UInt64, CrowdObstacle}
     zone_states            :: Dict{Int, ZoneState}
     stats                  :: SimStats
     zone_stats             :: Dict{Int, SimStats}                      # per-zone stats
@@ -608,6 +626,9 @@ mutable struct SimWorld
     verification_invariants    :: Dict{Symbol, VerificationInvariantRecord}
     verification_milestones    :: Dict{Symbol, VerificationMilestoneRecord}
     manifest_queues            :: Dict{Symbol, Vector{Tuple{Float64, Any}}}
+    # SC1.1 + SC1.2: Scoped event context & modular domain extensions
+    event_ctx                  :: EventContext
+    extensions                 :: Dict{DataType, AbstractWorldExtension}
 end
 
 """
@@ -619,9 +640,6 @@ function SimWorld(; seed::Integer = 42, use_zone_rngs::Bool = false, use_partiti
     SimWorld(
         Threads.Atomic{UInt64}(0),
         DirectEntityTable{DESAgent}(),
-        Dict{UInt64, CrowdAgent}(),
-        Dict{UInt64, FluidParticle}(),
-        Dict{UInt64, CrowdObstacle}(),
         Dict{Int, ZoneState}(),
         SimStats(),
         Dict{Int, SimStats}(),
@@ -681,8 +699,100 @@ function SimWorld(; seed::Integer = 42, use_zone_rngs::Bool = false, use_partiti
         Dict{Symbol, VerificationInvariantRecord}(),
         Dict{Symbol, VerificationMilestoneRecord}(),
         Dict{Symbol, Vector{Tuple{Float64, Any}}}(),
+        EventContext(),
+        Dict{DataType, AbstractWorldExtension}(),
     )
 end
+
+@inline function _legacy_store_or_nothing(w::SimWorld)::Union{Nothing, _LegacyDomainStore}
+    exts = getfield(w, :extensions)
+    isempty(exts) && return nothing
+    return get(exts, _LegacyDomainStore, nothing)
+end
+
+@inline function _legacy_store!(w::SimWorld)::_LegacyDomainStore
+    exts = getfield(w, :extensions)
+    ext = get(exts, _LegacyDomainStore, nothing)
+    ext !== nothing && return ext::_LegacyDomainStore
+    store = _LegacyDomainStore()
+    exts[_LegacyDomainStore] = store
+    return store
+end
+
+"""
+    set_extension!(world::SimWorld, ext::AbstractWorldExtension) -> ext
+
+Attach or replace a typed domain extension `ext` on `world`.
+"""
+function set_extension!(w::SimWorld, ext::T)::T where {T<:AbstractWorldExtension}
+    getfield(w, :extensions)[T] = ext
+    return ext
+end
+
+"""
+    get_extension(world::SimWorld, ::Type{T}) -> Union{T, Nothing}
+
+Retrieve extension `T` from `world`, or `nothing` if not attached.
+"""
+@inline function get_extension(w::SimWorld, ::Type{T})::Union{T, Nothing} where {T<:AbstractWorldExtension}
+    exts = getfield(w, :extensions)
+    isempty(exts) && return nothing
+    ext = get(exts, T, nothing)
+    return ext === nothing ? nothing : ext::T
+end
+
+"""
+    get_extension!(ctor, world::SimWorld, ::Type{T}) -> T
+
+Retrieve extension `T` from `world`, constructing and storing `ctor()` on first access.
+"""
+@inline function get_extension!(ctor::F, w::SimWorld, ::Type{T})::T where {F, T<:AbstractWorldExtension}
+    exts = getfield(w, :extensions)
+    ext = get(exts, T, nothing)
+    ext !== nothing && return ext::T
+    val = ctor()::T
+    exts[T] = val
+    return val
+end
+
+"""
+    has_extension(world::SimWorld, ::Type{T}) -> Bool
+
+Return `true` if `world` currently has an attached extension of type `T`.
+"""
+@inline has_extension(w::SimWorld, ::Type{T}) where {T<:AbstractWorldExtension} =
+    haskey(getfield(w, :extensions), T)
+
+"""
+    delete_extension!(world::SimWorld, ::Type{T}) -> Bool
+
+Remove extension `T` from `world` if present, returning `true` if deleted.
+"""
+function delete_extension!(w::SimWorld, ::Type{T})::Bool where {T<:AbstractWorldExtension}
+    exts = getfield(w, :extensions)
+    haskey(exts, T) || return false
+    delete!(exts, T)
+    return true
+end
+
+@inline function Base.getproperty(w::SimWorld, s::Symbol)
+    if s === :crowd_agents
+        return _legacy_store!(w).crowd_agents
+    elseif s === :fluid_particles
+        return _legacy_store!(w).fluid_particles
+    elseif s === :obstacles
+        return _legacy_store!(w).obstacles
+    end
+    return getfield(w, s)
+end
+
+@inline Base.setproperty!(w::SimWorld, s::Symbol, val) = setfield!(w, s, val)
+Base.propertynames(w::SimWorld) = (fieldnames(SimWorld)..., :crowd_agents, :fluid_particles, :obstacles)
+
+# Scoped EventContext forwarders on SimWorld
+@inline next_event_id!(w::SimWorld) = next_event_id!(w.event_ctx)
+@inline cancel!(w::SimWorld, id::UInt64) = cancel!(w.event_ctx, id)
+@inline is_cancelled(w::SimWorld, id::UInt64) = is_cancelled(w.event_ctx, id)
 
 @inline function _ensure_zone_vec_capacity!(world::SimWorld, zone_id::Int)
     zone_id > 0 || return nothing
@@ -910,22 +1020,26 @@ end
 Remove a crowd agent from the world. Use this instead of `remove_entity!`
 when only crowd agents are being removed.
 """
-remove_crowd_agent!(world::SimWorld, id::UInt64) =
-    (delete!(world.crowd_agents, id); world)
+function remove_crowd_agent!(world::SimWorld, id::UInt64)
+    st = _legacy_store_or_nothing(world)
+    st !== nothing && delete!(st.crowd_agents, id)
+    return world
+end
 
 """
     remove_entity!(world, id)
 
 Remove an entity of any type from the world by ID.
-Searches all four entity stores. Use only for world teardown or when the
-entity type is unknown. On the simulation hot path, prefer `remove_des_agent!`
-or `remove_crowd_agent!` to avoid 78ns of wasted hash lookups per call.
+Searches all active entity stores. On the DES hot path, prefer `remove_des_agent!`.
 """
 function remove_entity!(world::SimWorld, id::UInt64)
     delete!(world.des_agents, id)
-    delete!(world.crowd_agents, id)
-    delete!(world.fluid_particles, id)
-    delete!(world.obstacles, id)
+    st = _legacy_store_or_nothing(world)
+    if st !== nothing
+        delete!(st.crowd_agents, id)
+        delete!(st.fluid_particles, id)
+        delete!(st.obstacles, id)
+    end
     !isempty(world.entity_attributes)      && delete!(world.entity_attributes, id)
     !isempty(world.entity_visuals)         && delete!(world.entity_visuals, id)
     !isempty(world.entity_route_overrides) && delete!(world.entity_route_overrides, id)
@@ -943,7 +1057,11 @@ end
 """
     get_crowd_agent(world, id) -> Union{CrowdAgent, Nothing}
 """
-get_crowd_agent(world::SimWorld, id::UInt64) = get(world.crowd_agents, id, nothing)
+function get_crowd_agent(world::SimWorld, id::UInt64)
+    st = _legacy_store_or_nothing(world)
+    st === nothing && return nothing
+    return get(st.crowd_agents, id, nothing)
+end
 
 """
     update_crowd_agent!(world, id, agent)
@@ -1065,11 +1183,12 @@ end
 Return counts of all entity types in the world.
 """
 function entity_count(world::SimWorld)
+    st = _legacy_store_or_nothing(world)
     (
         des_agents      = length(world.des_agents),
-        crowd_agents    = length(world.crowd_agents),
-        fluid_particles = length(world.fluid_particles),
-        obstacles       = length(world.obstacles),
+        crowd_agents    = st === nothing ? 0 : length(st.crowd_agents),
+        fluid_particles = st === nothing ? 0 : length(st.fluid_particles),
+        obstacles       = st === nothing ? 0 : length(st.obstacles),
         zones           = length(world.zone_states),
     )
 end

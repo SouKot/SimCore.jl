@@ -110,13 +110,14 @@ Extract the target/owning zone ID from a `SimEvent` (`0` if not zone-specific).
 
 # Fallback pack_event for external user-defined SimEvent subtypes (defined here after
 # default_event_zone and default_event_priority_eps are available).
-@inline function pack_event(ev::SimEvent)::PackedEvent
-    slot = _store_ext_event(ev)
+@inline function pack_event(ctx::EventContext, ev::SimEvent)::PackedEvent
+    slot = _store_ext_event(ctx, ev)
     return PackedEvent(
         EV_EXTERNAL_EXT, 0x02, 0x0000, default_event_zone(ev), default_event_priority_eps(ev),
         UInt32(0), UInt64(0), slot, 0.0, 0.0,
     )
 end
+@inline pack_event(ev::SimEvent)::PackedEvent = pack_event(_DEFAULT_EVENT_CTX, ev)
 
 @inline function default_event_priority_eps(pe::PackedEvent)::Int32
     k = pe.kind

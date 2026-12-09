@@ -1,4 +1,13 @@
 using SimCore
+using SimCore: CrowdAgent, FluidParticle, CrowdObstacle, width, height, center,
+               add_crowd_agent!, remove_crowd_agent!, add_fluid_particle!, add_obstacle!,
+               get_crowd_agent, update_crowd_agent!,
+               CAP_ZONE_HOOKS, CAP_HYBRID_ABM_SYNC, CAP_FAILURES, CAP_FORK_JOIN,
+               CAP_NON_FIFO, CAP_DYNAMIC_ROUTING, CAP_CUSTOM_PROCESS,
+               CAP_INDEXING_CONVEYOR, CAP_UNSUPPORTED_ARRIVAL, CAP_ERS_RUNTIME_UNAVAILABLE,
+               apply_core_hysteresis, estimate_fluid_memory_bytes, estimate_abm_memory_bytes,
+               estimate_des_ram_bytes, estimate_host_ram_bytes,
+               estimate_fluid_step_cost_us, select_optimal_cpu_fluid_threads
 using Test
 using StaticArrays: SVector
 using Random
@@ -1309,4 +1318,5 @@ include("test_hardware_planner_phase3b.jl")
 include("test_analysis_and_pipeline.jl")
 include("test_hook_context.jl")
 include("test_ext_event_arena.jl")
+include("test_sc1_v03.jl")
 include("test_readme_snippets.jl")

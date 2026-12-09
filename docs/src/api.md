@@ -27,7 +27,9 @@ ScheduledChange
 TransferOut
 CustomUserEvent
 CancellableEvent
+EventContext
 cancel!
+consume_cancelled!
 is_cancelled
 PackedEvent
 release_packed_event!
@@ -82,6 +84,7 @@ table_to_csv
 ```@docs
 WelchDetector
 update!
+welch_update!
 warmup_complete
 ```
 
@@ -92,6 +95,13 @@ warmup_complete
 ```@docs
 StatsPipeline
 WarmupPolicy
+collector_value
+AbstractWorldExtension
+set_extension!
+get_extension
+get_extension!
+has_extension
+delete_extension!
 record_arrival!
 record_departure!
 record_queue_length!

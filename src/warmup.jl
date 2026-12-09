@@ -86,3 +86,10 @@ function update!(wd::WelchDetector, obs::Float64)
         end
     end
 end
+
+"""
+    welch_update!(wd::WelchDetector, obs::Float64)
+
+Non-colliding alias for `update!(wd, obs)` advancing a `WelchDetector` with one observation.
+"""
+@inline welch_update!(wd::WelchDetector, obs::Float64) = update!(wd, obs)

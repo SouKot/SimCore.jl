@@ -63,8 +63,16 @@ future interoperability, but this package intentionally avoids depending on it.
 """
 abstract type AbstractCollector end
 
-# Extend Base.merge! for all collector types (avoids export ambiguity with Base.merge!)
+# Extend Base.merge! and StatsAPI.fit! for all collector types (avoids export collisions)
 import Base: merge!
+import StatsAPI: fit!
+
+"""
+    collector_value(c::AbstractCollector)
+
+Non-colliding alias for `value(c)` retrieving the current estimate of collector `c`.
+"""
+@inline collector_value(c::AbstractCollector) = value(c)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # TASK 2 — MeanCollector
