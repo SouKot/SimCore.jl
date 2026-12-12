@@ -125,11 +125,12 @@ using Random
 
         # 1B-02: Fastest mode advances without sleeping
         @testset "Fastest mode (speed_factor=Inf) — no sleep (1B-02)" begin
+            throttle!(SimClock(Inf), 1.0)  # warm up JIT before timing
             clock = SimClock(Inf)
             t_start = time()
             throttle!(clock, 100.0)   # advance 100 simulated seconds instantly
             elapsed = time() - t_start
-            @test elapsed < 0.05          # should complete in < 50ms
+            @test elapsed < 0.5           # should complete well under 500ms even on shared CI runners
             @test sim_time(clock) == 100.0
         end
 

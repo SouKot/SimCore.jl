@@ -20,14 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`Tables.jl` conformance on `SimTable`:** Implemented `Tables.istable`, `Tables.columnaccess`, `Tables.columns`, `Tables.getcolumn`, `Tables.columnnames`, and `Tables.schema`, plus constructor `SimTable(id, tbl)` for any `Tables.jl` source.
 - **Ecosystem verb alignment:** `SimCore.fit!` now extends `StatsAPI.fit!`; added non-colliding exported aliases `collector_value` (`value`) and `welch_update!` (`update!`).
 
-### Changed
-- Removed `CUDA` from `[extras]` / `[targets] test` so CPU-only `Pkg.test()` runs without downloading CUDA artifacts (optional GPU path in `test/runtests.jl` continues running automatically when `CUDA.jl` and a functional GPU are present).
-
-## [v0.2.1]
-
 ### Fixed
 - **Unlimited External Event Storage (`events.jl`):** Replaced the fixed `131,072`-slot `_EXT_EVENT_RING` wrap-around buffer with a thread-safe, dynamically growable generational slot arena (`_ExtEventArena`) encoding `(gen << 32) | slot` into `PackedEvent.secondary_id`. Eliminates silent slot overwrites in long/large custom-event simulations and detects use-after-free reads with an explicit `ErrorException`.
 - Added and exported `release_packed_event!(pe)` (zero-cost inline no-op for built-in events; clears payload references and increments generation tags on external events).
+
+### Changed
+- Removed `CUDA` from `[extras]` / `[targets] test` so CPU-only `Pkg.test()` runs without downloading CUDA artifacts (optional GPU path in `test/runtests.jl` continues running automatically when `CUDA.jl` and a functional GPU are present).
 
 ## [v0.2.0]
 
