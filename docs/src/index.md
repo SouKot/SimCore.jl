@@ -3,6 +3,7 @@
 *Foundational discrete-event simulation engine, deterministic 128-bit event ordering, streaming statistics, control networks, and hardware execution planning in Julia.*
 
 [![CI](https://github.com/SouKot/SimCore.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/SouKot/SimCore.jl/actions/workflows/CI.yml)
+[![Coverage](https://codecov.io/gh/SouKot/SimCore.jl/branch/main/graph/badge.svg)](https://codecov.io/gh/SouKot/SimCore.jl)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 
 ---
