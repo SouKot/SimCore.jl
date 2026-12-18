@@ -122,6 +122,12 @@ julia --project=. examples/03_littles_law_audit.jl
 
 ---
 
+## Companion 3D Desktop Studio (HERMES Studio)
+
+`SimCore.jl` is a 100% standalone Julia package with zero GUI dependencies. If you are looking for an interactive 2D/3D visual simulation studio built on `SimCore.jl` and `SimDES.jl` (featuring accumulating conveyors, pedestrian crowd flow, live ImPlot charts, and embedded Julia scripting — 100% offline with zero telemetry), see [**HERMES Studio (Community Beta)**](https://github.com/SouKot/HERMES-Studio) and its [documentation portal](https://soukot.github.io/HERMES-Studio/).
+
+---
+
 ## Development Status, AI Disclosure & License
 
 `SimCore.jl` is currently in pre-`v1.0` development (`v0.3.0`). Public APIs may evolve based on community feedback; issue reports and analytical audit contributions are welcome via [GitHub Issues](https://github.com/SouKot/SimCore.jl/issues).
