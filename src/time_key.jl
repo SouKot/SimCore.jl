@@ -86,10 +86,14 @@ Return canonical micro-step phase priority for tie-breaking simultaneous events 
 @inline default_event_priority_eps(::SimEvent)::Int32          = Int32(0)
 @inline default_event_priority_eps(::ScheduledChange)::Int32   = Int32(-20)
 @inline default_event_priority_eps(::ProcessComplete)::Int32   = Int32(-10)
+@inline default_event_priority_eps(::SetupComplete)::Int32     = Int32(-10)
 @inline default_event_priority_eps(::TransferOut)::Int32       = Int32(-10)
 @inline default_event_priority_eps(::UnloadingComplete)::Int32 = Int32(-10)
-@inline default_event_priority_eps(::LoadingComplete)::Int32   = Int32(-10)
-@inline default_event_priority_eps(::EntityArrival)::Int32     = Int32(10)
+@inline default_event_priority_eps(::LoadingComplete)::Int32        = Int32(-10)
+@inline default_event_priority_eps(::ResourceGrantedEvent)::Int32   = Int32(-20)
+@inline default_event_priority_eps(::RackReadyEvent)::Int32         = Int32(-10)
+@inline default_event_priority_eps(::TransporterArriveEvent)::Int32 = Int32(-10)
+@inline default_event_priority_eps(::EntityArrival)::Int32          = Int32(10)
 
 """
     default_event_zone(ev::SimEvent) -> Int32
@@ -99,6 +103,7 @@ Extract the target/owning zone ID from a `SimEvent` (`0` if not zone-specific).
 @inline default_event_zone(::SimEvent)::Int32              = Int32(0)
 @inline default_event_zone(e::EntityArrival)::Int32        = Int32(e.zone_id)
 @inline default_event_zone(e::ProcessComplete)::Int32      = Int32(e.station_id)
+@inline default_event_zone(e::SetupComplete)::Int32        = Int32(e.station_id)
 @inline default_event_zone(e::ResourceFailure)::Int32      = Int32(e.resource_id)
 @inline default_event_zone(e::ScheduledChange)::Int32      = Int32(e.zone_id)
 @inline default_event_zone(e::TransferOut)::Int32          = Int32(e.dest_zone)
@@ -106,7 +111,10 @@ Extract the target/owning zone ID from a `SimEvent` (`0` if not zone-specific).
 @inline default_event_zone(e::LoadingStart)::Int32         = Int32(e.station_id)
 @inline default_event_zone(e::LoadingComplete)::Int32      = Int32(e.station_id)
 @inline default_event_zone(e::UnloadingStart)::Int32       = Int32(e.station_id)
-@inline default_event_zone(e::UnloadingComplete)::Int32    = Int32(e.station_id)
+@inline default_event_zone(e::UnloadingComplete)::Int32      = Int32(e.station_id)
+@inline default_event_zone(e::ResourceGrantedEvent)::Int32   = Int32(e.zone_id)
+@inline default_event_zone(e::RackReadyEvent)::Int32         = Int32(e.zone_id)
+@inline default_event_zone(e::TransporterArriveEvent)::Int32 = Int32(e.fleet_idx)
 
 # Fallback pack_event for external user-defined SimEvent subtypes (defined here after
 # default_event_zone and default_event_priority_eps are available).
@@ -122,9 +130,10 @@ end
 @inline function default_event_priority_eps(pe::PackedEvent)::Int32
     k = pe.kind
     k === EV_ENTITY_ARRIVAL && return Int32(10)
-    (k === EV_PROCESS_COMPLETE || k === EV_TRANSFER_OUT ||
-     k === EV_UNLOADING_COMPLETE || k === EV_LOADING_COMPLETE) && return Int32(-10)
-    k === EV_SCHEDULED_CHANGE && return Int32(-20)
+    (k === EV_PROCESS_COMPLETE || k === EV_SETUP_COMPLETE || k === EV_TRANSFER_OUT ||
+     k === EV_UNLOADING_COMPLETE || k === EV_LOADING_COMPLETE ||
+     k === EV_RACK_READY || k === EV_TRANSPORTER_ARRIVE) && return Int32(-10)
+    (k === EV_SCHEDULED_CHANGE || k === EV_RESOURCE_GRANTED) && return Int32(-20)
     k === EV_EXTERNAL_EXT && return pe.priority
     return Int32(0)
 end

@@ -115,6 +115,15 @@ mutable struct ZoneState
     paused_at               :: Float64
     in_service              :: Vector{Tuple{UInt64, Float64, UInt64}}
     preempted               :: Vector{Tuple{UInt64, Float64}}
+    in_setup                :: Vector{Tuple{UInt64, Float64, UInt64}}
+    preempted_setup         :: Vector{Tuple{UInt64, Float64, Symbol}}
+    waiting_resource        :: Vector{UInt64}
+    last_setup_family       :: Symbol
+    off_shift               :: Bool
+    off_shift_pending       :: Bool
+    shift_capacity_scale    :: Float64
+    failed_servers          :: Int
+    completed_cycles        :: Int
 end
 
 ZoneState(ql::Int, bs::Int, cap::Int, ns::Int, let_t::Float64, q::Vector{UInt64}) =
@@ -129,6 +138,10 @@ ZoneState(ql::Int, bs::Int, cap::Int, ns::Int, let_t::Float64, q::Vector{UInt64}
         ns, false, -1.0,
         Tuple{UInt64, Float64, UInt64}[],
         Tuple{UInt64, Float64}[],
+        Tuple{UInt64, Float64, UInt64}[],
+        Tuple{UInt64, Float64, Symbol}[],
+        UInt64[],
+        Symbol(""), false, false, 1.0, 0, 0,
     )
 
 """
@@ -496,21 +509,123 @@ mutable struct ResourcePool
 end
 ResourcePool(name::Symbol, capacity::Integer) = ResourcePool(name, Int(capacity), 0, Dict{UInt64, Int}())
 
-"""Active interval `[start_s, end_s)` of a shift schedule (seconds)."""
+"""Interval `[start_s, end_s)` of a shift schedule with optional capacity scale and label."""
 struct ShiftWindow
-    start_s :: Float64
-    end_s   :: Float64
+    start_s        :: Float64
+    end_s          :: Float64
+    capacity_scale :: Float64
+    kind           :: Symbol
+    label          :: String
 end
+
+ShiftWindow(start_s::Real, end_s::Real; capacity_scale::Real=1.0, kind::Symbol=:work, label::AbstractString="") =
+    ShiftWindow(Float64(start_s), Float64(end_s), max(0.0, Float64(capacity_scale)), kind, String(label))
 
 """
     ShiftSchedule
 
-Repeating (`cycle_length > 0`) or one-shot (`cycle_length <= 0`) set of active windows.
+Repeating (`cycle_length > 0`) or one-shot (`cycle_length <= 0`) calendar schedule
+with cyclic/one-shot intervals, optional start offset, capacity scaling, interruption policy,
+and exception windows (holidays / planned shutdowns).
 """
 struct ShiftSchedule
-    name         :: Symbol
-    cycle_length :: Float64
-    windows      :: Vector{ShiftWindow}
+    name                :: Symbol
+    cycle_length        :: Float64
+    windows             :: Vector{ShiftWindow}
+    start_offset_s      :: Float64
+    interruption_policy :: InterruptionPolicy
+    exceptions          :: Vector{ShiftWindow}
+end
+
+ShiftSchedule(name::Symbol, cycle_length::Real, windows::Vector{ShiftWindow};
+              start_offset_s::Real=0.0,
+              interruption_policy::InterruptionPolicy=INTERRUPT_FINISH_CURRENT,
+              exceptions::Vector{ShiftWindow}=ShiftWindow[]) =
+    ShiftSchedule(name, Float64(cycle_length), windows, Float64(start_offset_s), interruption_policy, exceptions)
+
+"""
+    evaluate_shift_at(sched::ShiftSchedule, t::Float64)
+        -> (active::Bool, scale::Float64, kind::Symbol, label::String, next_change_t::Float64)
+
+Evaluate a shift schedule at simulation time `t` and return the current shift state plus
+the exact timestamp `next_change_t` (`Inf` if no future boundary exists). Zero-allocation.
+"""
+function evaluate_shift_at(sched::ShiftSchedule, t::Float64)
+    # 1. Check absolute-time exception windows first (holidays, planned maintenance, overtime)
+    next_exc_start = Inf
+    for ex in sched.exceptions
+        if t >= ex.start_s && t < ex.end_s
+            return (ex.capacity_scale > 0.0, ex.capacity_scale, ex.kind, ex.label, ex.end_s)
+        elseif ex.start_s > t && ex.start_s < next_exc_start
+            next_exc_start = ex.start_s
+        end
+    end
+
+    # 2. Evaluate base cyclic or one-shot windows
+    cl = sched.cycle_length
+    active = false
+    scale = 0.0
+    kind = :off
+    label = ""
+    next_base_t = Inf
+
+    if cl <= 0.0
+        if isempty(sched.windows)
+            return (true, 1.0, :work, "", next_exc_start)
+        end
+        for w in sched.windows
+            if t >= w.start_s && t < w.end_s
+                active = w.capacity_scale > 0.0
+                scale = w.capacity_scale
+                kind = w.kind
+                label = w.label
+                next_base_t = min(next_base_t, w.end_s)
+            elseif w.start_s > t
+                next_base_t = min(next_base_t, w.start_s)
+            end
+        end
+        return (active, scale, kind, label, min(next_base_t, next_exc_start))
+    end
+
+    if isempty(sched.windows)
+        return (true, 1.0, :work, "", next_exc_start)
+    end
+
+    tc = mod(t + sched.start_offset_s, cl)
+    min_dt = Inf
+    for w in sched.windows
+        ws = mod(w.start_s, cl)
+        we = w.end_s
+        span = we - w.start_s
+        if span >= cl
+            active = w.capacity_scale > 0.0
+            scale = w.capacity_scale
+            kind = w.kind
+            label = w.label
+        elseif we <= cl
+            if tc >= w.start_s && tc < we
+                active = w.capacity_scale > 0.0
+                scale = w.capacity_scale
+                kind = w.kind
+                label = w.label
+            end
+        else
+            # Midnight-crossing cyclic interval: [ws, cl) union [0, mod(we, cl))
+            we_mod = mod(we, cl)
+            if tc >= ws || tc < we_mod
+                active = w.capacity_scale > 0.0
+                scale = w.capacity_scale
+                kind = w.kind
+                label = w.label
+            end
+        end
+        ds = mod(ws - tc, cl)
+        ds > 1e-12 && (min_dt = min(min_dt, ds))
+        de = mod(we - tc, cl)
+        de > 1e-12 && (min_dt = min(min_dt, de))
+    end
+    next_base_t = isfinite(min_dt) ? (t + min_dt) : Inf
+    return (active, scale, kind, label, min(next_base_t, next_exc_start))
 end
 
 mutable struct VerificationInvariantRecord

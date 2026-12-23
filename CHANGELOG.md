@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.4.0] - 2026-12-23
+
+### Added
+- **7-State Station Residency & Bottleneck Accounting (`stats.jl`, `world.jl`, `events.jl`):** Added mutually exclusive `StationState` & `InterruptionPolicy` enums, `ZoneStateResidency` (attached to `SimStats.residency`, tracking `working_time`, `setup_time`, `starved_time`, `blocked_time`, `waiting_resource_time`, `failed_time`, `off_shift_time`, `paused_time`, active streak / bottleneck windows, `max_queue_len`, `scrapped_count`), `state_percentages`, `scheduled_utilization`, and `calendar_utilization`.
+- **Shift Calendars & Lock-Free Setup Events:** Extended `ShiftWindow` and `ShiftSchedule` with `capacity_scale`, `kind`, `label`, `start_offset_s`, `interruption_policy`, `exceptions`, and zero-allocation `evaluate_shift_at`. Added `SetupComplete` (`EV_SETUP_COMPLETE = 12`) and reserved lock-free `PackedEvent` tags (`13..15`) plus pre-interned event symbols `11..16`.
+- **Port-Indexed Multi-Infeed Arrivals (`events.jl`, `V2.2b`):** Added `port_idx::UInt16` to `EntityArrival`, packed into `PackedEvent.reserved` (`1-based` port index, default `1`, preserving the `48`-byte zero-allocation layout).
+- **Windows & macOS Live `HardwarePlanner` Probers:** Added `WindowsHardwareProber` and `MacOSHardwareProber` (using zero-allocation OS queries where supported) alongside `LinuxProcProber`, plus live `Sys.iswindows()` / `Sys.isapple()` prober verification coverage in `test/test_hardware_planner_phase3a.jl`.
+- **Policy-Aware Execution Arbitration:** Added `allow_gpu` and `max_cpu_threads` cap controls to `arbitrate_execution_plan` so SKU/license policies constrain solver hardware selection cleanly.
+- **V2.2c Material-Handling Events (`events.jl`, `time_key.jl`):** Added `TransporterArriveEvent` (`EV_TRANSPORTER_ARRIVE=13`), `ResourceGrantedEvent` (`EV_RESOURCE_GRANTED=14`), and `RackReadyEvent` (`EV_RACK_READY=15`) using the reserved `PackedEvent` tags while keeping the 48-byte `isbitstype` zero-allocation layout.
+
 ## [v0.3.0]
 
 ### Breaking Changes

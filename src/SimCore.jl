@@ -56,9 +56,10 @@ include("hardware_planner.jl")
 
 # Events
 export SimEvent, EventContext
-export EntityArrival, ProcessComplete, ResourceFailure, ScheduledChange,
+export EntityArrival, ProcessComplete, SetupComplete, ResourceFailure, ScheduledChange,
        TransferOut, NullEvent, CustomUserEvent,
-       LoadingStart, LoadingComplete, UnloadingStart, UnloadingComplete
+       LoadingStart, LoadingComplete, UnloadingStart, UnloadingComplete,
+       ResourceGrantedEvent, RackReadyEvent, TransporterArriveEvent
 export CancellableEvent, cancel!, consume_cancelled!, next_event_id!, is_cancelled
 export PackedEvent, pack_event, unpack_event, release_packed_event!,
        intern_event_symbol, event_symbol
@@ -68,7 +69,8 @@ export enable_zone_rngs!, disable_zone_rngs!, get_zone_rng, next_zone_event_seq!
 
 @_public EventKindTag, EV_NULL, EV_ENTITY_ARRIVAL, EV_PROCESS_COMPLETE, EV_TRANSFER_OUT,
         EV_RESOURCE_FAILURE, EV_SCHEDULED_CHANGE, EV_LOADING_START, EV_LOADING_COMPLETE,
-        EV_UNLOADING_START, EV_UNLOADING_COMPLETE, EV_CUSTOM_USER, EV_EXTERNAL_EXT
+        EV_UNLOADING_START, EV_UNLOADING_COMPLETE, EV_CUSTOM_USER, EV_EXTERNAL_EXT,
+        EV_SETUP_COMPLETE, EV_TRANSPORTER_ARRIVE, EV_RESOURCE_GRANTED, EV_RACK_READY
 
 # Clock
 export SimClock, throttle!, pause!, unpause!, set_speed!, step_once!, reset!,
@@ -102,7 +104,7 @@ export SimWorld, ZoneState, DirectEntityTable, new_entity_id!,
        get_table, get_row, get_row_by_key, get_col, get_cell, set_cell!, add_row!,
        to_matrix, find_rows, find_first, get_next_scheduled_row,
        parse_csv_table, table_to_csv,
-       ResourcePool, ShiftWindow, ShiftSchedule
+       ResourcePool, ShiftWindow, ShiftSchedule, evaluate_shift_at
 
 @_public add_crowd_agent!, remove_crowd_agent!, add_fluid_particle!, add_obstacle!,
         get_crowd_agent, update_crowd_agent!,
@@ -113,7 +115,13 @@ export SimWorld, ZoneState, DirectEntityTable, new_entity_id!,
 export SimStats, record_arrival!, record_departure!, record_queue_length!,
        record_utilization!, record_uptime!, record_blocked!, reset_stats!, sim_summary,
        mean_queue_length, mean_wait_time, mean_sojourn_time,
-       utilization, blocking_probability
+       utilization, blocking_probability,
+       StationState, STATE_OFF_SHIFT, STATE_FAILED, STATE_PAUSED, STATE_BLOCKED,
+       STATE_SETUP, STATE_WORKING, STATE_WAITING_RESOURCE, STATE_STARVED,
+       InterruptionPolicy, INTERRUPT_FINISH_CURRENT, INTERRUPT_PREEMPT_RESUME,
+       INTERRUPT_PREEMPT_RESTART, INTERRUPT_PREEMPT_SCRAP,
+       ZoneStateResidency, reset_residency!, record_residency!,
+       state_percentages, scheduled_utilization, calendar_utilization
 
 # ── Sprint 4I: Warmup ─────────────────────────────────────────────────────────
 export WelchDetector, update!, welch_update!, warmup_complete
@@ -145,7 +153,8 @@ export gpu_mean_var, gpu_histogram
         estimate_des_ram_bytes, estimate_host_ram_bytes,
         estimate_fluid_step_cost_us, select_optimal_cpu_fluid_threads
 export AbstractHardwareProber, OSCapacitySample,
-       LinuxProcProber, FallbackHardwareProber, MockHardwareProber,
+       LinuxProcProber, WindowsHardwareProber, MacOSHardwareProber,
+       FallbackHardwareProber, MockHardwareProber,
        default_hardware_prober, probe_unused_capacity!, probe_unused_cpu_cores,
        HardwareProfile, update_hardware_profile,
        detect_physical_cores, detect_cpu_cache_hierarchy,

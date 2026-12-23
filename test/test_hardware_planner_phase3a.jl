@@ -329,4 +329,63 @@ end
         @test haskey(d["workload"], "fluid_bytes_per_float")
         @test haskey(d["workload"], "est_des_entities")
     end
+
+    @testset "6. Windows & macOS Hardware Prober Pure Math & Cross-OS Safety" begin
+        @test SimCore._parse_win32_filetime(UInt32(0x1234_5678), UInt32(0x0000_0001)) == UInt64(0x0000_0001_1234_5678)
+
+        # Windows kernelTime includes idleTime:
+        # d_idle = 10_000, d_kernel = 14_000 (kernel busy = 4_000), d_user = 4_000 => total_busy = 8_000, total_all = 18_000... wait:
+        # Clean case: d_idle = 800, d_kernel = 1_000 (kernel_busy = 200), d_user = 600 => d_busy = 800, d_all = 1_600
+        # d_self = 400 -> ext_busy = 400 out of 1_600 on 16 logical threads => 4.0 external cores
+        w_ext = SimCore._compute_windows_external_load_cores(
+            UInt64(1_000), UInt64(2_000), UInt64(1_000), UInt64(200),
+            UInt64(1_800), UInt64(3_000), UInt64(1_600), UInt64(600),
+            16,
+        )
+        @test w_ext ≈ 4.0 atol=1e-9
+
+        # Zero elapsed time sentinel
+        @test SimCore._compute_windows_external_load_cores(
+            UInt64(100), UInt64(200), UInt64(50), UInt64(10),
+            UInt64(100), UInt64(200), UInt64(50), UInt64(10),
+            8,
+        ) < 0.0
+
+        # Self >= total_busy clamps to 0.0
+        @test SimCore._compute_windows_external_load_cores(
+            UInt64(0), UInt64(800), UInt64(200), UInt64(100),
+            UInt64(700), UInt64(900), UInt64(300), UInt64(600),
+            8,
+        ) == 0.0
+
+        wp = WindowsHardwareProber()
+        _alloc_check_sample(wp)
+        _alloc_check_probe(wp)
+        @test 1 <= _alloc_check_probe(wp) <= Sys.CPU_THREADS
+        @test (@allocated _alloc_check_probe(wp)) == 0
+
+        mp = MacOSHardwareProber()
+        _alloc_check_sample(mp)
+        _alloc_check_probe(mp)
+        @test 1 <= _alloc_check_probe(mp) <= Sys.CPU_THREADS
+        @test (@allocated _alloc_check_probe(mp)) == 0
+
+        if Sys.iswindows()
+            @test default_hardware_prober() isa WindowsHardwareProber
+            wp_live = default_hardware_prober()
+            probe_unused_capacity!(wp_live)
+            sleep(0.02)
+            s_win = probe_unused_capacity!(wp_live; include_memory = true)
+            @test wp_live.has_prev == true
+            @test 1 <= s_win.available_cpu_cores <= Sys.CPU_THREADS
+            @test 1 <= detect_physical_cores() <= Sys.CPU_THREADS
+            @test detect_cpu_cache_hierarchy()[1] >= 16 * 1024
+            @test (@allocated _alloc_check_default_probe()) == 0
+        elseif Sys.isapple()
+            @test default_hardware_prober() isa MacOSHardwareProber
+            @test 1 <= detect_physical_cores() <= Sys.CPU_THREADS
+            @test detect_cpu_cache_hierarchy()[1] >= 16 * 1024
+            @test (@allocated _alloc_check_default_probe()) == 0
+        end
+    end
 end

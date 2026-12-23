@@ -79,15 +79,24 @@ struct EntityArrival <: SimEvent
     time        :: Float64
     priority    :: Int
     is_external :: Bool
+    port_idx    :: UInt16
 end
 
 """ 3-arg constructor: FIFO priority, external arrival (backward compat). """
 EntityArrival(entity_id::UInt64, zone_id::Int, time::Float64) =
-    EntityArrival(entity_id, zone_id, time, 0, true)
+    EntityArrival(entity_id, zone_id, time, 0, true, UInt16(0))
 
 """ 4-arg constructor: custom priority, external arrival (backward compat). """
 EntityArrival(entity_id::UInt64, zone_id::Int, time::Float64, priority::Int) =
-    EntityArrival(entity_id, zone_id, time, priority, true)
+    EntityArrival(entity_id, zone_id, time, priority, true, UInt16(0))
+
+""" 5-arg constructor: explicit is_external, default port 0 (backward compat). """
+EntityArrival(entity_id::UInt64, zone_id::Int, time::Float64, priority::Int, is_external::Bool) =
+    EntityArrival(entity_id, zone_id, time, priority, is_external, UInt16(0))
+
+""" Explicit Int port convenience constructor. """
+EntityArrival(entity_id::UInt64, zone_id::Int, time::Float64, priority::Int, is_external::Bool, port_idx::Integer) =
+    EntityArrival(entity_id, zone_id, time, priority, is_external, UInt16(max(0, port_idx)))
 
 """
     ProcessComplete(entity_id, station_id, time)
@@ -100,6 +109,17 @@ A service/process operation completes at a station.
 - `time::Float64`: scheduled simulated time of completion
 """
 struct ProcessComplete <: SimEvent
+    entity_id  :: UInt64
+    station_id :: Int
+    time       :: Float64
+end
+
+"""
+    SetupComplete(entity_id, station_id, time)
+
+A changeover / setup phase completes at a station before service begins.
+"""
+struct SetupComplete <: SimEvent
     entity_id  :: UInt64
     station_id :: Int
     time       :: Float64
@@ -285,6 +305,55 @@ CustomUserEvent(zone_id::Int, element_id::String, tag::Symbol, time::Float64;
                 callback::Union{Nothing, Function} = nothing) =
     CustomUserEvent(zone_id, element_id, tag, time, payload, interval, callback)
 
+"""
+    ResourceGrantedEvent(pool_idx, unit_idx, request_id, zone_id, entity_id, phase, time)
+
+Dispatched when a resource unit from `pool_idx` arrives / is granted for a request.
+"""
+struct ResourceGrantedEvent <: SimEvent
+    pool_idx   :: Int
+    unit_idx   :: Int
+    request_id :: UInt64
+    zone_id    :: Int
+    entity_id  :: UInt64
+    phase      :: UInt8
+    time       :: Float64
+end
+
+"""
+    RackReadyEvent(zone_id, entity_id, slot_idx, time)
+
+Dispatched when a stored item's putaway lift time and minimum dwell time have elapsed
+at `storage_rack` zone `zone_id`.
+"""
+struct RackReadyEvent <: SimEvent
+    zone_id   :: Int
+    entity_id :: UInt64
+    slot_idx  :: Int
+    time      :: Float64
+end
+
+"""
+    TransporterArriveEvent(fleet_idx, vehicle_idx, event_subkind, node_idx, job_id, entity_id, time)
+
+Dispatched for a vehicle in `TransporterRuntime` (`fleet_idx`, `vehicle_idx`):
+- `1`: node segment step arrival (`node_idx`)
+- `2`: loading complete (`load_done`)
+- `3`: unloading complete (`unload_done`)
+- `4`: charging complete (`charge_done`)
+- `5`: manual driver boarded (`driver_boarded`)
+- `6`: idle grace driver dismount (`driver_dismount`)
+"""
+struct TransporterArriveEvent <: SimEvent
+    fleet_idx     :: Int
+    vehicle_idx   :: Int
+    event_subkind :: UInt8
+    node_idx      :: Int
+    job_id        :: UInt64
+    entity_id     :: UInt64
+    time          :: Float64
+end
+
 
 # ── Cancellable event wrapper ──────────────────────────────────────────────────
 
@@ -354,26 +423,38 @@ with zero per-event heap boxing.
     EV_UNLOADING_COMPLETE = 9
     EV_CUSTOM_USER        = 10
     EV_EXTERNAL_EXT       = 11
+    EV_SETUP_COMPLETE     = 12
+    EV_TRANSPORTER_ARRIVE = 13
+    EV_RESOURCE_GRANTED   = 14
+    EV_RACK_READY         = 15
 end
 
 const _EVENT_SYM_LOCK = ReentrantLock()
 const _EVENT_SYM_VEC  = Symbol[
     :Repair, :DetectorTrip, :OpenDoor, :StartFan, :EvacAlarm,
     :_accum_check, :_index_pulse, :_outlet_retry, :_upstream_wake, :_feeder_retry,
+    :ShiftChange, :BatchTimeout, :MaintenanceStart, :MaintenanceEnd,
+    :FailureClockCheck, :TransporterChargeDone,
 ]
 const _EVENT_SYM_MAP  = Dict{Symbol, UInt32}(s => UInt32(i) for (i, s) in enumerate(_EVENT_SYM_VEC))
 
 @inline function intern_event_symbol(s::Symbol)::UInt32
-    s === :Repair         && return UInt32(1)
-    s === :DetectorTrip   && return UInt32(2)
-    s === :OpenDoor       && return UInt32(3)
-    s === :StartFan       && return UInt32(4)
-    s === :EvacAlarm      && return UInt32(5)
-    s === :_accum_check   && return UInt32(6)
-    s === :_index_pulse   && return UInt32(7)
-    s === :_outlet_retry  && return UInt32(8)
-    s === :_upstream_wake && return UInt32(9)
-    s === :_feeder_retry  && return UInt32(10)
+    s === :Repair                && return UInt32(1)
+    s === :DetectorTrip          && return UInt32(2)
+    s === :OpenDoor              && return UInt32(3)
+    s === :StartFan              && return UInt32(4)
+    s === :EvacAlarm             && return UInt32(5)
+    s === :_accum_check          && return UInt32(6)
+    s === :_index_pulse          && return UInt32(7)
+    s === :_outlet_retry         && return UInt32(8)
+    s === :_upstream_wake        && return UInt32(9)
+    s === :_feeder_retry         && return UInt32(10)
+    s === :ShiftChange           && return UInt32(11)
+    s === :BatchTimeout          && return UInt32(12)
+    s === :MaintenanceStart      && return UInt32(13)
+    s === :MaintenanceEnd        && return UInt32(14)
+    s === :FailureClockCheck     && return UInt32(15)
+    s === :TransporterChargeDone && return UInt32(16)
     return lock(_EVENT_SYM_LOCK) do
         get!(_EVENT_SYM_MAP, s) do
             push!(_EVENT_SYM_VEC, s)
@@ -383,7 +464,7 @@ const _EVENT_SYM_MAP  = Dict{Symbol, UInt32}(s => UInt32(i) for (i, s) in enumer
 end
 
 @inline function event_symbol(id::UInt32)::Symbol
-    (id >= UInt32(1) && id <= UInt32(10)) && return @inbounds _EVENT_SYM_VEC[Int(id)]
+    (id >= UInt32(1) && id <= UInt32(16)) && return @inbounds _EVENT_SYM_VEC[Int(id)]
     return lock(_EVENT_SYM_LOCK) do
         @inbounds _EVENT_SYM_VEC[Int(id)]
     end
@@ -482,12 +563,17 @@ function pack_event end
 )
 
 @inline pack_event(ev::EntityArrival)::PackedEvent = PackedEvent(
-    EV_ENTITY_ARRIVAL, UInt8(ev.is_external), 0x0000, Int32(ev.zone_id), Int32(ev.priority), UInt32(0),
+    EV_ENTITY_ARRIVAL, UInt8(ev.is_external), ev.port_idx, Int32(ev.zone_id), Int32(ev.priority), UInt32(0),
     ev.entity_id, UInt64(0), ev.time, 0.0,
 )
 
 @inline pack_event(ev::ProcessComplete)::PackedEvent = PackedEvent(
     EV_PROCESS_COMPLETE, 0x00, 0x0000, Int32(ev.station_id), Int32(0), UInt32(0),
+    ev.entity_id, UInt64(0), ev.time, 0.0,
+)
+
+@inline pack_event(ev::SetupComplete)::PackedEvent = PackedEvent(
+    EV_SETUP_COMPLETE, 0x00, 0x0000, Int32(ev.station_id), Int32(0), UInt32(0),
     ev.entity_id, UInt64(0), ev.time, 0.0,
 )
 
@@ -519,12 +605,16 @@ end
 @inline pack_event(::EventContext, ev::NullEvent) = pack_event(ev)
 @inline pack_event(::EventContext, ev::EntityArrival) = pack_event(ev)
 @inline pack_event(::EventContext, ev::ProcessComplete) = pack_event(ev)
+@inline pack_event(::EventContext, ev::SetupComplete) = pack_event(ev)
 @inline pack_event(::EventContext, ev::TransferOut) = pack_event(ev)
 @inline pack_event(::EventContext, ev::ResourceFailure) = pack_event(ev)
 @inline pack_event(::EventContext, ev::LoadingStart) = pack_event(ev)
 @inline pack_event(::EventContext, ev::LoadingComplete) = pack_event(ev)
 @inline pack_event(::EventContext, ev::UnloadingStart) = pack_event(ev)
 @inline pack_event(::EventContext, ev::UnloadingComplete) = pack_event(ev)
+@inline pack_event(::EventContext, ev::ResourceGrantedEvent) = pack_event(ev)
+@inline pack_event(::EventContext, ev::RackReadyEvent) = pack_event(ev)
+@inline pack_event(::EventContext, ev::TransporterArriveEvent) = pack_event(ev)
 
 @inline pack_event(ev::LoadingStart)::PackedEvent = PackedEvent(
     EV_LOADING_START, 0x00, 0x0000, Int32(ev.station_id), Int32(0), UInt32(0),
@@ -546,6 +636,21 @@ end
     ev.item_id, ev.carrier_id, ev.time, 0.0,
 )
 
+@inline pack_event(ev::ResourceGrantedEvent)::PackedEvent = PackedEvent(
+    EV_RESOURCE_GRANTED, ev.phase, 0x0000, Int32(ev.zone_id), Int32(ev.pool_idx), UInt32(max(0, ev.unit_idx)),
+    ev.request_id, ev.entity_id, ev.time, 0.0,
+)
+
+@inline pack_event(ev::RackReadyEvent)::PackedEvent = PackedEvent(
+    EV_RACK_READY, 0x00, 0x0000, Int32(ev.zone_id), Int32(ev.slot_idx), UInt32(0),
+    ev.entity_id, UInt64(0), ev.time, 0.0,
+)
+
+@inline pack_event(ev::TransporterArriveEvent)::PackedEvent = PackedEvent(
+    EV_TRANSPORTER_ARRIVE, ev.event_subkind, 0x0000, Int32(ev.fleet_idx), Int32(ev.vehicle_idx), UInt32(max(0, ev.node_idx)),
+    ev.job_id, ev.entity_id, ev.time, 0.0,
+)
+
 @inline function pack_event(ctx::EventContext, ev::CustomUserEvent)::PackedEvent
     sym_id = intern_event_symbol(ev.tag)
     if isempty(ev.element_id) && ev.payload === nothing && ev.callback === nothing
@@ -564,8 +669,9 @@ end
 
 @inline function unpack_event(ctx::EventContext, pe::PackedEvent)::SimEvent
     k = pe.kind
-    k === EV_ENTITY_ARRIVAL && return EntityArrival(pe.entity_id, Int(pe.zone_id), pe.time, Int(pe.priority), (pe.flags & 0x01) != 0x00)
+    k === EV_ENTITY_ARRIVAL && return EntityArrival(pe.entity_id, Int(pe.zone_id), pe.time, Int(pe.priority), (pe.flags & 0x01) != 0x00, pe.reserved)
     k === EV_PROCESS_COMPLETE && return ProcessComplete(pe.entity_id, Int(pe.zone_id), pe.time)
+    k === EV_SETUP_COMPLETE && return SetupComplete(pe.entity_id, Int(pe.zone_id), pe.time)
     k === EV_TRANSFER_OUT && return TransferOut(pe.entity_id, Int(pe.zone_id), pe.time)
     k === EV_RESOURCE_FAILURE && return ResourceFailure(Int(pe.zone_id), Float32(pe.aux_float), pe.time)
     if k === EV_SCHEDULED_CHANGE
@@ -582,6 +688,9 @@ end
     k === EV_LOADING_COMPLETE && return LoadingComplete(pe.secondary_id, pe.entity_id, Int(pe.zone_id), pe.time)
     k === EV_UNLOADING_START && return UnloadingStart(pe.secondary_id, pe.entity_id, Int(pe.zone_id), pe.time, pe.aux_float)
     k === EV_UNLOADING_COMPLETE && return UnloadingComplete(pe.secondary_id, pe.entity_id, Int(pe.zone_id), pe.time)
+    k === EV_RESOURCE_GRANTED && return ResourceGrantedEvent(Int(pe.priority), Int(pe.sym_id), pe.entity_id, Int(pe.zone_id), pe.secondary_id, pe.flags, pe.time)
+    k === EV_RACK_READY && return RackReadyEvent(Int(pe.zone_id), pe.entity_id, Int(pe.priority), pe.time)
+    k === EV_TRANSPORTER_ARRIVE && return TransporterArriveEvent(Int(pe.zone_id), Int(pe.priority), pe.flags, Int(pe.sym_id), pe.entity_id, pe.secondary_id, pe.time)
     if k === EV_CUSTOM_USER
         (pe.flags & 0x02) != 0x00 && return _load_ext_event(ctx, pe.secondary_id)
         return CustomUserEvent(Int(pe.zone_id), "", event_symbol(pe.sym_id), pe.time, nothing, pe.aux_float, nothing)

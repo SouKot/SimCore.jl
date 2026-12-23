@@ -37,6 +37,156 @@ All mutable fields — updated in the simulation hot path.
 - `recent_service_samples::Vector{Float64}`: buffer of recent individual service time observations
 - `recent_wait_samples::Vector{Float64}`: buffer of recent individual queue wait time observations
 """
+@enum StationState::UInt8 begin
+    STATE_OFF_SHIFT        = 1
+    STATE_FAILED           = 2
+    STATE_PAUSED           = 3
+    STATE_BLOCKED          = 4
+    STATE_SETUP            = 5
+    STATE_WORKING          = 6
+    STATE_WAITING_RESOURCE = 7
+    STATE_STARVED          = 8
+end
+
+@enum InterruptionPolicy::UInt8 begin
+    INTERRUPT_FINISH_CURRENT  = 1
+    INTERRUPT_PREEMPT_RESUME  = 2
+    INTERRUPT_PREEMPT_RESTART = 3
+    INTERRUPT_PREEMPT_SCRAP   = 4
+end
+
+"""
+    ZoneStateResidency
+
+Zero-allocation mutually-exclusive 7-state (+ paused) station time accumulator
+and active-period bottleneck tracker (SEMI E10 / Roser-Nakano-Tanaka compliant).
+"""
+mutable struct ZoneStateResidency
+    off_shift_time        :: Float64
+    failed_time           :: Float64
+    paused_time           :: Float64
+    blocked_time          :: Float64
+    setup_time            :: Float64
+    working_time          :: Float64
+    waiting_resource_time :: Float64
+    starved_time          :: Float64
+    elapsed_time          :: Float64
+    last_state            :: StationState
+    active_streak_start   :: Float64
+    active_time           :: Float64
+    longest_active_streak :: Float64
+    bottleneck_time       :: Float64
+    max_queue_len         :: Int
+    scrapped_count        :: Int
+end
+
+ZoneStateResidency() = ZoneStateResidency(
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    STATE_STARVED, NaN, 0.0, 0.0, 0.0, 0, 0,
+)
+
+@inline function reset_residency!(r::ZoneStateResidency, t::Float64 = 0.0)
+    r.off_shift_time        = 0.0
+    r.failed_time           = 0.0
+    r.paused_time           = 0.0
+    r.blocked_time          = 0.0
+    r.setup_time            = 0.0
+    r.working_time          = 0.0
+    r.waiting_resource_time = 0.0
+    r.starved_time          = 0.0
+    r.elapsed_time          = 0.0
+    r.active_streak_start   = isnan(r.active_streak_start) ? NaN : t
+    r.active_time           = 0.0
+    r.longest_active_streak = 0.0
+    r.bottleneck_time       = 0.0
+    r.max_queue_len         = 0
+    r.scrapped_count        = 0
+    return r
+end
+
+@inline function _is_active_bottleneck_state(st::StationState)::Bool
+    return st === STATE_WORKING || st === STATE_SETUP ||
+           st === STATE_FAILED || st === STATE_WAITING_RESOURCE
+end
+
+@inline function record_residency!(
+    r::ZoneStateResidency,
+    dt::Float64,
+    f_off::Float64,
+    f_fail::Float64,
+    f_pause::Float64,
+    f_block::Float64,
+    f_setup::Float64,
+    f_work::Float64,
+    f_wres::Float64,
+    f_starve::Float64,
+    dom_state::StationState,
+    t::Float64,
+)
+    dt <= 0.0 && return r
+    r.off_shift_time        += f_off * dt
+    r.failed_time           += f_fail * dt
+    r.paused_time           += f_pause * dt
+    r.blocked_time          += f_block * dt
+    r.setup_time            += f_setup * dt
+    r.working_time          += f_work * dt
+    r.waiting_resource_time += f_wres * dt
+    r.starved_time          += f_starve * dt
+    r.elapsed_time          += dt
+
+    active_frac = f_work + f_setup + f_fail + f_wres
+    if active_frac > 0.0
+        r.active_time += active_frac * dt
+        if isnan(r.active_streak_start)
+            r.active_streak_start = t - dt
+        end
+        streak = t - r.active_streak_start
+        if streak > r.longest_active_streak
+            r.longest_active_streak = streak
+        end
+    else
+        r.active_streak_start = NaN
+    end
+    r.last_state = dom_state
+    return r
+end
+
+@inline function state_percentages(r::ZoneStateResidency)
+    tot = r.elapsed_time
+    if tot <= 0.0
+        return (
+            working_pct = 0.0,
+            setup_pct = 0.0,
+            starved_pct = 0.0,
+            blocked_pct = 0.0,
+            waiting_resource_pct = 0.0,
+            failed_pct = 0.0,
+            off_shift_pct = 0.0,
+            paused_pct = 0.0,
+        )
+    end
+    inv = 100.0 / tot
+    return (
+        working_pct          = r.working_time * inv,
+        setup_pct            = r.setup_time * inv,
+        starved_pct          = r.starved_time * inv,
+        blocked_pct          = r.blocked_time * inv,
+        waiting_resource_pct = r.waiting_resource_time * inv,
+        failed_pct           = r.failed_time * inv,
+        off_shift_pct        = r.off_shift_time * inv,
+        paused_pct           = r.paused_time * inv,
+    )
+end
+
+@inline function scheduled_utilization(r::ZoneStateResidency)::Float64
+    sched = r.elapsed_time - r.off_shift_time - r.paused_time
+    return sched > 0.0 ? clamp(r.working_time / sched, 0.0, 1.0) : 0.0
+end
+
+@inline function calendar_utilization(r::ZoneStateResidency)::Float64
+    return r.elapsed_time > 0.0 ? clamp(r.working_time / r.elapsed_time, 0.0, 1.0) : 0.0
+end
+
 mutable struct SimStats
     total_events           :: Int
     total_arrivals         :: Int
@@ -55,6 +205,7 @@ mutable struct SimStats
     recent_service_samples :: Vector{Float64}
     recent_wait_samples    :: Vector{Float64}
     recent_sample_cursor   :: Int
+    residency              :: ZoneStateResidency
 end
 
 """
@@ -65,7 +216,8 @@ Create a fresh statistics accumulator (all zeros, warmup incomplete).
 SimStats() = SimStats(0, 0, 0, 0,
                       0.0, 0, 0.0, 0, 0.0, 0,
                       0.0, 0.0, 0.0, false,
-                      Float64[], Float64[], 0)
+                      Float64[], Float64[], 0,
+                      ZoneStateResidency())
 
 SimStats(total_events::Int, total_arrivals::Int, total_departures::Int, blocked_count::Int,
          queue_length_sum::Float64, queue_length_samples::Int, wait_time_sum::Float64, wait_time_samples::Int,
@@ -74,7 +226,7 @@ SimStats(total_events::Int, total_arrivals::Int, total_departures::Int, blocked_
     SimStats(total_events, total_arrivals, total_departures, blocked_count,
              queue_length_sum, queue_length_samples, wait_time_sum, wait_time_samples,
              sojourn_time_sum, sojourn_time_samples, busy_time, uptime, elapsed_sim_time, warmup_complete,
-             Float64[], Float64[], 0)
+             Float64[], Float64[], 0, ZoneStateResidency())
 
 SimStats(total_events::Int, total_arrivals::Int, total_departures::Int, blocked_count::Int,
          queue_length_sum::Float64, queue_length_samples::Int, wait_time_sum::Float64, wait_time_samples::Int,
@@ -84,7 +236,7 @@ SimStats(total_events::Int, total_arrivals::Int, total_departures::Int, blocked_
     SimStats(total_events, total_arrivals, total_departures, blocked_count,
              queue_length_sum, queue_length_samples, wait_time_sum, wait_time_samples,
              sojourn_time_sum, sojourn_time_samples, busy_time, uptime, elapsed_sim_time, warmup_complete,
-             recent_service_samples, recent_wait_samples, 0)
+             recent_service_samples, recent_wait_samples, 0, ZoneStateResidency())
 
 """
     reset_stats!(stats)
@@ -109,6 +261,7 @@ function reset_stats!(stats::SimStats)
     empty!(stats.recent_service_samples)
     empty!(stats.recent_wait_samples)
     stats.recent_sample_cursor = 0
+    reset_residency!(stats.residency)
     return stats
 end
 
@@ -273,16 +426,28 @@ println("L=\$(sm.L)  Wq=\$(sm.Wq)  util=\$(sm.utilization)")
 ```
 """
 function sim_summary(stats::SimStats)
+    sp = state_percentages(stats.residency)
     return (
-        L                = mean_queue_length(stats),
-        Wq               = mean_wait_time(stats),
-        W                = mean_sojourn_time(stats),
-        utilization      = utilization(stats),
-        blocking_prob    = blocking_probability(stats),
-        total_arrivals   = stats.total_arrivals,
-        total_departures = stats.total_departures,
-        blocked_count    = stats.blocked_count,
-        total_events     = stats.total_events,
+        L                     = mean_queue_length(stats),
+        Wq                    = mean_wait_time(stats),
+        W                     = mean_sojourn_time(stats),
+        utilization           = utilization(stats),
+        scheduled_utilization = scheduled_utilization(stats.residency),
+        blocking_prob         = blocking_probability(stats),
+        total_arrivals        = stats.total_arrivals,
+        total_departures      = stats.total_departures,
+        blocked_count         = stats.blocked_count,
+        total_events          = stats.total_events,
+        max_queue_len         = stats.residency.max_queue_len,
+        scrapped_count        = stats.residency.scrapped_count,
+        working_pct           = sp.working_pct,
+        setup_pct             = sp.setup_pct,
+        starved_pct           = sp.starved_pct,
+        blocked_pct           = sp.blocked_pct,
+        waiting_resource_pct  = sp.waiting_resource_pct,
+        failed_pct            = sp.failed_pct,
+        off_shift_pct         = sp.off_shift_pct,
+        paused_pct            = sp.paused_pct,
     )
 end
 

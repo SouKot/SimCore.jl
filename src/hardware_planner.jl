@@ -240,6 +240,60 @@ function detect_cpu_cache_hierarchy()::Tuple{Int, Int, Int}
                     l3 = sz
                 end
             end
+        elseif Sys.iswindows()
+            len_ref = Ref{UInt32}(0)
+            ccall((:GetLogicalProcessorInformationEx, "kernel32"), Int32,
+                  (UInt32, Ptr{UInt8}, Ptr{UInt32}), UInt32(2), C_NULL, len_ref)
+            if len_ref[] >= 0x18 && len_ref[] <= 0x0010_0000
+                buf = Vector{UInt8}(undef, len_ref[])
+                ok = ccall((:GetLogicalProcessorInformationEx, "kernel32"), Int32,
+                           (UInt32, Ptr{UInt8}, Ptr{UInt32}), UInt32(2), buf, len_ref)
+                if ok != 0
+                    got_l1 = false
+                    got_l2 = false
+                    got_l3 = false
+                    pos = 1
+                    nbytes = Int(len_ref[])
+                    @inbounds while pos + 24 <= nbytes
+                        rel = GC.@preserve buf unsafe_load(Ptr{UInt32}(pointer(buf, pos)))
+                        sz_rec = Int(GC.@preserve buf unsafe_load(Ptr{UInt32}(pointer(buf, pos + 4))))
+                        sz_rec < 24 && break
+                        if rel == UInt32(2)
+                            lvl = buf[pos + 8]
+                            csz = Int(GC.@preserve buf unsafe_load(Ptr{UInt32}(pointer(buf, pos + 12))))
+                            ctype = GC.@preserve buf unsafe_load(Ptr{UInt32}(pointer(buf, pos + 16)))
+                            if csz > 0
+                                if lvl == 0x01 && (ctype == UInt32(2) || ctype == UInt32(0)) && !got_l1
+                                    l1d = csz; got_l1 = true
+                                elseif lvl == 0x02 && !got_l2
+                                    l2 = csz; got_l2 = true
+                                elseif lvl == 0x03 && !got_l3
+                                    l3 = csz; got_l3 = true
+                                end
+                            end
+                        end
+                        pos += sz_rec
+                    end
+                end
+            end
+        elseif Sys.isapple()
+            for (cname, target_idx) in (("hw.l1dcachesize", 1), ("hw.l2cachesize", 2), ("hw.l3cachesize", 3))
+                val_ref = Ref{UInt64}(0)
+                sz_ref = Ref{Csize_t}(sizeof(UInt64))
+                rc = ccall(:sysctlbyname, Cint,
+                           (Cstring, Ptr{UInt64}, Ptr{Csize_t}, Ptr{Cvoid}, Csize_t),
+                           cname, val_ref, sz_ref, C_NULL, 0)
+                if rc == 0 && val_ref[] > 0
+                    v = Int(val_ref[])
+                    if target_idx == 1
+                        l1d = v
+                    elseif target_idx == 2
+                        l2 = v
+                    else
+                        l3 = v
+                    end
+                end
+            end
         end
     catch
     end
@@ -327,6 +381,35 @@ function detect_physical_cores()::Int
             if !isempty(pairs)
                 phys = length(pairs)
             end
+        elseif Sys.iswindows()
+            len_ref = Ref{UInt32}(0)
+            ccall((:GetLogicalProcessorInformationEx, "kernel32"), Int32,
+                  (UInt32, Ptr{UInt8}, Ptr{UInt32}), UInt32(0), C_NULL, len_ref)
+            if len_ref[] >= 0x08 && len_ref[] <= 0x0010_0000
+                buf = Vector{UInt8}(undef, len_ref[])
+                ok = ccall((:GetLogicalProcessorInformationEx, "kernel32"), Int32,
+                           (UInt32, Ptr{UInt8}, Ptr{UInt32}), UInt32(0), buf, len_ref)
+                if ok != 0
+                    core_count = 0
+                    pos = 1
+                    nbytes = Int(len_ref[])
+                    @inbounds while pos + 7 <= nbytes
+                        rel = GC.@preserve buf unsafe_load(Ptr{UInt32}(pointer(buf, pos)))
+                        sz_rec = Int(GC.@preserve buf unsafe_load(Ptr{UInt32}(pointer(buf, pos + 4))))
+                        sz_rec < 8 && break
+                        rel == UInt32(0) && (core_count += 1)
+                        pos += sz_rec
+                    end
+                    core_count > 0 && (phys = core_count)
+                end
+            end
+        elseif Sys.isapple()
+            val_ref = Ref{Int32}(0)
+            sz_ref = Ref{Csize_t}(sizeof(Int32))
+            rc = ccall(:sysctlbyname, Cint,
+                       (Cstring, Ptr{Int32}, Ptr{Csize_t}, Ptr{Cvoid}, Csize_t),
+                       "hw.physicalcpu", val_ref, sz_ref, C_NULL, 0)
+            rc == 0 && val_ref[] > 0 && (phys = Int(val_ref[]))
         end
     catch
     end
@@ -839,6 +922,203 @@ function probe_unused_capacity!(
     end
 end
 
+@inline _parse_win32_filetime(lo::UInt32, hi::UInt32)::UInt64 =
+    (UInt64(hi) << 32) | UInt64(lo)
+
+@inline function _compute_windows_external_load_cores(
+    prev_idle::UInt64,
+    prev_kernel::UInt64,
+    prev_user::UInt64,
+    prev_self::UInt64,
+    cur_idle::UInt64,
+    cur_kernel::UInt64,
+    cur_user::UInt64,
+    cur_self::UInt64,
+    n_logical::Int,
+)::Float64
+    d_idle   = cur_idle   >= prev_idle   ? (cur_idle - prev_idle)     : UInt64(0)
+    d_kernel = cur_kernel >= prev_kernel ? (cur_kernel - prev_kernel) : UInt64(0)
+    d_user   = cur_user   >= prev_user   ? (cur_user - prev_user)     : UInt64(0)
+    d_all    = d_kernel + d_user
+    d_all == 0 && return -1.0
+    # Windows GetSystemTimes kernelTime already includes idleTime.
+    d_kernel_busy = d_kernel >= d_idle ? (d_kernel - d_idle) : UInt64(0)
+    d_busy   = d_kernel_busy + d_user
+    d_self   = cur_self >= prev_self ? (cur_self - prev_self) : UInt64(0)
+    ext_busy = d_busy > d_self ? Float64(d_busy - d_self) : 0.0
+    n_log = Float64(max(1, n_logical))
+    return clamp((ext_busy / Float64(d_all)) * n_log, 0.0, n_log)
+end
+
+"""
+    WindowsHardwareProber <: AbstractHardwareProber
+
+Zero-allocation (steady-state) Windows `kernel32` hardware capacity prober using
+`GetSystemTimes`, `GetProcessTimes`, and `Sys.*_memory()`.
+"""
+mutable struct WindowsHardwareProber <: AbstractHardwareProber
+    lock             :: ReentrantLock
+    prev_idle        :: UInt64
+    prev_kernel      :: UInt64
+    prev_user        :: UInt64
+    prev_self        :: UInt64
+    has_prev         :: Bool
+    cached_total_ram :: UInt64
+    cached_free_ram  :: UInt64
+    last_sample      :: OSCapacitySample
+    ft_buf           :: Vector{UInt32}
+end
+
+function WindowsHardwareProber()
+    init_sample = OSCapacitySample(1, 0, max(1, Sys.CPU_THREADS), 0.0, 1, UInt64(0), UInt64(0), UInt64(0))
+    return WindowsHardwareProber(
+        ReentrantLock(),
+        UInt64(0), UInt64(0), UInt64(0), UInt64(0), false,
+        UInt64(0), UInt64(0),
+        init_sample,
+        zeros(UInt32, 14), # [1..6]: sys idle/kernel/user; [7..14]: proc create/exit/kernel/user
+    )
+end
+
+function probe_unused_capacity!(
+    p::WindowsHardwareProber;
+    physical_cores::Int = detect_physical_cores(),
+    logical_threads::Int = max(1, Sys.CPU_THREADS),
+    self_active_threads::Int = 1,
+    refresh_limits::Bool = false,
+    include_memory::Bool = false,
+)::OSCapacitySample
+    lock(p.lock)
+    try
+        now_ns = time_ns()
+        eff_phys = max(1, physical_cores)
+        n_log = max(1, logical_threads)
+        ext_load = 0.0
+
+        if Sys.iswindows()
+            try
+                ft_buf = p.ft_buf
+                ok_sys = GC.@preserve ft_buf begin
+                    ptr = pointer(ft_buf)
+                    ccall((:GetSystemTimes, "kernel32"), Int32,
+                          (Ptr{UInt32}, Ptr{UInt32}, Ptr{UInt32}),
+                          ptr, ptr + 8, ptr + 16)
+                end
+                hproc = ccall((:GetCurrentProcess, "kernel32"), Ptr{Cvoid}, ())
+                ok_proc = GC.@preserve ft_buf begin
+                    ptr = pointer(ft_buf)
+                    ccall((:GetProcessTimes, "kernel32"), Int32,
+                          (Ptr{Cvoid}, Ptr{UInt32}, Ptr{UInt32}, Ptr{UInt32}, Ptr{UInt32}),
+                          hproc, ptr + 24, ptr + 32, ptr + 40, ptr + 48)
+                end
+                if ok_sys != 0 && ok_proc != 0
+                    @inbounds begin
+                        cur_idle   = _parse_win32_filetime(p.ft_buf[1], p.ft_buf[2])
+                        cur_kernel = _parse_win32_filetime(p.ft_buf[3], p.ft_buf[4])
+                        cur_user   = _parse_win32_filetime(p.ft_buf[5], p.ft_buf[6])
+                        cur_self   = _parse_win32_filetime(p.ft_buf[11], p.ft_buf[12]) +
+                                     _parse_win32_filetime(p.ft_buf[13], p.ft_buf[14])
+                    end
+                    if p.has_prev
+                        delta_load = _compute_windows_external_load_cores(
+                            p.prev_idle, p.prev_kernel, p.prev_user, p.prev_self,
+                            cur_idle, cur_kernel, cur_user, cur_self, n_log,
+                        )
+                        ext_load = delta_load < 0.0 ? p.last_sample.external_cpu_load_cores : delta_load
+                    end
+                    p.prev_idle   = cur_idle
+                    p.prev_kernel = cur_kernel
+                    p.prev_user   = cur_user
+                    p.prev_self   = cur_self
+                    p.has_prev    = true
+                end
+            catch
+            end
+        end
+
+        if include_memory || refresh_limits || p.cached_total_ram == 0
+            p.cached_total_ram = Sys.total_memory()
+            p.cached_free_ram = Sys.free_memory()
+        end
+
+        avail = clamp(eff_phys - floor(Int, ext_load + 0.5), 1, eff_phys)
+        sample = OSCapacitySample(
+            eff_phys,
+            0,
+            n_log,
+            ext_load,
+            avail,
+            p.cached_free_ram,
+            p.cached_total_ram,
+            now_ns,
+        )
+        p.last_sample = sample
+        return sample
+    finally
+        unlock(p.lock)
+    end
+end
+
+"""
+    MacOSHardwareProber <: AbstractHardwareProber
+
+Zero-allocation macOS hardware capacity prober using `getloadavg` and `Sys.*_memory()`.
+"""
+mutable struct MacOSHardwareProber <: AbstractHardwareProber
+    lock             :: ReentrantLock
+    cached_total_ram :: UInt64
+    cached_free_ram  :: UInt64
+    loadavg_buf      :: Vector{Float64}
+end
+
+function MacOSHardwareProber()
+    return MacOSHardwareProber(ReentrantLock(), UInt64(0), UInt64(0), zeros(Float64, 3))
+end
+
+function probe_unused_capacity!(
+    p::MacOSHardwareProber;
+    physical_cores::Int = detect_physical_cores(),
+    logical_threads::Int = max(1, Sys.CPU_THREADS),
+    self_active_threads::Int = 1,
+    refresh_limits::Bool = false,
+    include_memory::Bool = false,
+)::OSCapacitySample
+    lock(p.lock)
+    try
+        eff_phys = max(1, physical_cores)
+        n_log = max(1, logical_threads)
+        ext_load = 0.0
+        if Sys.isapple()
+            try
+                la_buf = p.loadavg_buf
+                rc = GC.@preserve la_buf ccall(:getloadavg, Cint, (Ptr{Float64}, Cint), pointer(la_buf), Cint(3))
+                if rc >= 1
+                    load1 = @inbounds p.loadavg_buf[1]
+                    ext_load = clamp(max(0.0, load1 - Float64(max(0, self_active_threads))), 0.0, Float64(n_log))
+                end
+            catch
+            end
+        end
+        if include_memory || refresh_limits || p.cached_total_ram == 0
+            p.cached_total_ram = Sys.total_memory()
+            p.cached_free_ram = Sys.free_memory()
+        end
+        avail = clamp(eff_phys - floor(Int, ext_load + 0.5), 1, eff_phys)
+        return OSCapacitySample(
+            eff_phys,
+            0,
+            n_log,
+            ext_load,
+            avail,
+            p.cached_free_ram,
+            p.cached_total_ram,
+            time_ns(),
+        )
+    finally
+        unlock(p.lock)
+    end
+end
+
 """
     FallbackHardwareProber <: AbstractHardwareProber
 
@@ -936,12 +1216,15 @@ function probe_unused_capacity!(
 end
 
 const _DEFAULT_LINUX_PROBER = Ref{Union{Nothing, LinuxProcProber}}(nothing)
+const _DEFAULT_WINDOWS_PROBER = Ref{Union{Nothing, WindowsHardwareProber}}(nothing)
+const _DEFAULT_MACOS_PROBER = Ref{Union{Nothing, MacOSHardwareProber}}(nothing)
 const _DEFAULT_FALLBACK_PROBER = FallbackHardwareProber()
 
 """
     default_hardware_prober() -> AbstractHardwareProber
 
 Return the cached OS hardware capacity prober (`LinuxProcProber` on Linux,
+`WindowsHardwareProber` on Windows, `MacOSHardwareProber` on macOS,
 `FallbackHardwareProber` elsewhere).
 """
 function default_hardware_prober()::AbstractHardwareProber
@@ -952,6 +1235,20 @@ function default_hardware_prober()::AbstractHardwareProber
             _DEFAULT_LINUX_PROBER[] = lp
         end
         return lp
+    elseif Sys.iswindows()
+        wp = _DEFAULT_WINDOWS_PROBER[]
+        if wp === nothing
+            wp = WindowsHardwareProber()
+            _DEFAULT_WINDOWS_PROBER[] = wp
+        end
+        return wp
+    elseif Sys.isapple()
+        mp = _DEFAULT_MACOS_PROBER[]
+        if mp === nothing
+            mp = MacOSHardwareProber()
+            _DEFAULT_MACOS_PROBER[] = mp
+        end
+        return mp
     end
     return _DEFAULT_FALLBACK_PROBER
 end
@@ -972,6 +1269,22 @@ function probe_unused_cpu_cores(
 )::Int
     # Union-split concrete probers so calling via the default abstract binding stays 0-alloc
     if prober isa LinuxProcProber
+        return probe_unused_capacity!(
+            prober;
+            physical_cores = physical_cores,
+            logical_threads = logical_threads,
+            self_active_threads = self_active_threads,
+            refresh_limits = refresh_limits,
+        ).available_cpu_cores
+    elseif prober isa WindowsHardwareProber
+        return probe_unused_capacity!(
+            prober;
+            physical_cores = physical_cores,
+            logical_threads = logical_threads,
+            self_active_threads = self_active_threads,
+            refresh_limits = refresh_limits,
+        ).available_cpu_cores
+    elseif prober isa MacOSHardwareProber
         return probe_unused_capacity!(
             prober;
             physical_cores = physical_cores,
