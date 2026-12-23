@@ -79,7 +79,8 @@ println("Dispatched $(typeof(cev.inner)) at simulated time t = $t")
 
 1. **Deterministic Event Kernel**:
    - `SimClock`: Wall-clock synchronized or unthrottled (`Inf`) virtual clock with pause, speed scaling, and single-step support.
-   - `EventKey` & `PackedEvent`: Picosecond-quantized total ordering `(t_ps, priority_eps, source_zone, seq)` and unboxed value-type event payloads eliminating IEEE-754 tie drift.
+   - `EventKey` & `PackedEvent`: Picosecond-quantized total ordering `(t_ps, priority_eps, source_zone, seq)` and unboxed 48-byte `isbitstype` event payloads eliminating IEEE-754 tie drift, including port-indexed `EntityArrival` (`port_idx::UInt16`), `SetupComplete`, `TransporterArriveEvent`, `ResourceGrantedEvent`, and `RackReadyEvent`.
+   - **7-State Station Residency & Shift Calendars**: Mutually exclusive `StationState` (`ZoneStateResidency`, `state_percentages`, `scheduled_utilization`, `calendar_utilization`, Roser active-period streak tracking) and zero-allocation `ShiftSchedule` / `ShiftWindow` (`evaluate_shift_at`).
    - **Per-Zone `Xoshiro` RNGs**: Isolated zone RNG streams (`enable_zone_rngs!`, `get_zone_rng`) for bit-for-bit reproducibility across serial and partitioned runs.
 2. **Online Streaming Statistics (`StatsPipeline`)**:
    - **Welford's Algorithm**: Single-pass mean and variance ($M_{2,k}$) avoiding catastrophic cancellation.
@@ -89,7 +90,7 @@ println("Dispatched $(typeof(cev.inner)) at simulated time t = $t")
 3. **Control Networks, Typed Tables & Hook Plumbing**:
    - `ControlNetwork` (`LogicControlNode`, `TimeDelayNode`, `DeadbandNode`, `ActuatorBinding`), concrete-typed `SimTable` (`Tables.jl` interface, `parse_csv_table`, `table_to_csv`), modular `AbstractWorldExtension` slots on `SimWorld`, and `HookContext` / `PortDirectory`.
 4. **Hardware Arbitration & GPU Acceleration (`SimCoreGPUExt`)**:
-   - `HardwareProfile`, `WorkloadProfile`, and `arbitrate_execution_plan` delineate sequential CPU event dispatch from parallel array reductions (`gpu_mean_var`, `gpu_histogram` via `AcceleratedKernels.jl`).
+   - `HardwareProfile`, cross-platform live capacity probers (`LinuxProcProber`, `WindowsHardwareProber`, `MacOSHardwareProber`), `WorkloadProfile`, and policy-capped `arbitrate_execution_plan` (`allow_gpu`, `max_cpu_threads`) delineate sequential CPU event dispatch from parallel array reductions (`gpu_mean_var`, `gpu_histogram` via `AcceleratedKernels.jl`).
 
 ---
 
@@ -130,7 +131,7 @@ julia --project=. examples/03_littles_law_audit.jl
 
 ## Development Status, AI Disclosure & License
 
-`SimCore.jl` is currently in pre-`v1.0` development (`v0.3.0`). Public APIs may evolve based on community feedback; issue reports and analytical audit contributions are welcome via [GitHub Issues](https://github.com/SouKot/SimCore.jl/issues).
+`SimCore.jl` is currently in pre-`v1.0` development (`v0.4.0`). Public APIs may evolve based on community feedback; issue reports and analytical audit contributions are welcome via [GitHub Issues](https://github.com/SouKot/SimCore.jl/issues).
 
 Portions of this codebase were developed with AI pair-programming assistance under human engineering review and formal test verification in [`test/runtests.jl`](test/runtests.jl).
 

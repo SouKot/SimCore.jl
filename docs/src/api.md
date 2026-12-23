@@ -22,10 +22,14 @@ sim_time
 SimEvent
 EntityArrival
 ProcessComplete
+SetupComplete
 ResourceFailure
 ScheduledChange
 TransferOut
 CustomUserEvent
+ResourceGrantedEvent
+RackReadyEvent
+TransporterArriveEvent
 CancellableEvent
 EventContext
 cancel!
@@ -96,6 +100,12 @@ warmup_complete
 StatsPipeline
 WarmupPolicy
 collector_value
+StationState
+ZoneStateResidency
+ShiftWindow
+ShiftSchedule
+evaluate_shift_at
+ResourcePool
 AbstractWorldExtension
 set_extension!
 get_extension
@@ -123,6 +133,8 @@ EngineCapabilities
 ExecutionOverrides
 ExecutionPlan
 probe_hardware
+WindowsHardwareProber
+MacOSHardwareProber
 arbitrate_execution_plan
 execution_plan_to_dict
 check_littles_law
