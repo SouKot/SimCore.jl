@@ -60,3 +60,25 @@ jobs:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
+
+  examples:
+    name: Standalone Examples (01..08)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v2
+      - name: Run standalone examples suite
+        env:
+          JULIA_NUM_THREADS: '2'
+        run: |
+          julia -e '
+            using Pkg
+            Pkg.activate(mktempdir())
+            Pkg.develop(PackageSpec(path = pwd()))
+            Pkg.add(["Test", "DataStructures", "Tables", "Random", "Printf", "Statistics"])
+            include("test/test_examples.jl")
+          '

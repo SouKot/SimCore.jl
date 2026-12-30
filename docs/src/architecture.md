@@ -1,71 +1,76 @@
-# Architecture & Event Dispatch
+# [Architecture & Event Dispatch](@id Architecture)
 
 ## Core Principles
 
 `SimCore.jl` follows three core architectural principles:
 
-1. **No Global Mutable State:** All simulation state is encapsulated within struct instances (`SimWorld`, `StatsPipeline`, `SimClock`).
+1. **No Global Mutable State:** All simulation state is encapsulated within struct instances (`SimWorld`, `StatsPipeline`, `SimClock`, `EventContext`).
 2. **Type-Stable & Deterministic Dispatch:** Inner event loops, 128-bit event ordering, and statistical updates are strictly type-stable and allocation-free on hot paths.
 3. **Downward Dependencies Only:** `SimCore` has zero knowledge of visualizers, GUI shells, or higher-level domain solvers.
-
-```mermaid
-flowchart TD
-    Clock["SimClock\n(Time & Wall-Clock Throttling)"] --> Loop["Event Scheduler / Loop"]
-    Key["EventKey + PackedEvent\n(128-bit Deterministic Tie-Breaking)"] --> FEL["FutureEventList"]
-    FEL --> Loop
-    Loop --> Dispatch["dispatch!(world, fel, event, t)"]
-    Dispatch --> Control["ControlNetwork + FluidCommand"]
-    Dispatch --> Pipeline["StatsPipeline\n(Online Streaming Reductions)"]
-```
 
 ---
 
 ## Simulation Clock (`SimClock`)
 
-The `SimClock` manages simulated time `t` and wall-clock synchronization.
+`SimClock` manages simulated time `t` and optional wall-clock synchronization:
 
-```julia
-clock = SimClock()
-set_speed!(clock, 2.0)   # Run at 2x real-time speed
-# or set_speed!(clock, Inf) for unthrottled maximum-speed computation
+```@example sc_arch
+using SimCore
+
+clock = SimClock(Inf)     # Unthrottled maximum-speed execution
+throttle!(clock, 12.5)
+println("sim_time = ", sim_time(clock), " | paused = ", is_paused(clock))
+
+pause!(clock)
+step_once!(clock)
+unpause!(clock)
+reset!(clock)
+println("After reset: sim_time = ", sim_time(clock))
 ```
 
 ### Throttle Behavior
 - `speed_factor == Inf`: Updates `sim_time` without sleeping (fastest execution).
 - `speed_factor < Inf`: Sleeps the calling thread until real elapsed wall time matches `sim_time / speed_factor`.
-- `paused == true`: Blocks execution until `unpause!(clock)` or `step_once!(clock)` is invoked.
+- `paused == true`: Holds execution until `unpause!(clock)` or `step_once!(clock)` is invoked.
 
 ---
 
-## Event Scheduling, Total Ordering & Per-Zone RNGs
+## Event Hierarchy, `EventKey` & `PackedEvent`
 
-Every simulation event inherits from the abstract type `SimEvent`.
+Every simulation event inherits from [`SimEvent`](@ref):
 
-### Event Types
-- `EntityArrival(entity_id, zone_id, time, priority, is_external)`: Entry of an item or customer.
-- `ProcessComplete(entity_id, station_id, time)`: Service completion at a server or station.
-- `ResourceFailure(resource_id, severity, time)`: Machine breakdown or degradation.
-- `ScheduledChange{S}(zone_id, time)`: Pre-scheduled state transition.
-- `TransferOut`, `LoadingStart`, `LoadingComplete`, `UnloadingStart`, `UnloadingComplete`: Transport and carrier-cargo handoff events.
-- `CustomUserEvent(zone_id, element_id, tag, time, payload, interval, callback)`: User-injected scheduled callbacks.
+- [`EntityArrival`](@ref), [`ProcessComplete`](@ref), [`SetupComplete`](@ref), [`ResourceFailure`](@ref), [`ScheduledChange`](@ref), [`TransferOut`](@ref), [`NullEvent`](@ref), [`CustomUserEvent`](@ref)
+- Material-handling & transport events: [`LoadingStart`](@ref), [`LoadingComplete`](@ref), [`UnloadingStart`](@ref), [`UnloadingComplete`](@ref), [`ResourceGrantedEvent`](@ref), [`RackReadyEvent`](@ref), [`TransporterArriveEvent`](@ref)
 
-### Deterministic 128-bit `EventKey` & `PackedEvent`
-Floating-point addition drifts by 1 ULP across execution orders (`0.1 + 0.1 + 0.1 != 0.3`). `SimCore` quantizes time to exact integer picoseconds (`PICOSECONDS_PER_SEC = 10^12`) inside a 24-byte immutable `EventKey(t_ps, priority_eps, source_zone, seq)`, guaranteeing identical total ordering across both serial and multi-threaded PDES runs.
-
-`PackedEvent` stores lightweight value-type event payloads (`EventKindTag`, timestamp, entity, zone, symbol intern ID, integer priority/arg, and auxiliary float) for zero-GC-pressure FEL heaps.
-
-### Per-Zone Deterministic RNG Streams
-Calling `enable_zone_rngs!(world, master_seed)` equips each zone with an independent `Xoshiro` PRNG (`get_zone_rng(world, zone_id)`) and monotonic per-zone sequence counter (`next_zone_event_seq!(world, zone_id)`), keeping Monte Carlo sampling reproducible regardless of cross-zone scheduling order.
-
-### Lazy Cancellation
-Events can be cancelled in $O(1)$ time by passing their unique `UInt64` identifier to `cancel!(id)` or `cancel!(fel, id)`. The event remains in the heap but is skipped upon dequeue.
+```@example sc_arch
+ctx = EventContext()
+ev  = SetupComplete(UInt64(7), 2, 15.25)
+pe  = pack_event(ctx, ev)
+println("Packed kind = ", pe.kind, " | time = ", pe.time, " | unpacked = ", unpack_event(ctx, pe))
+release_packed_event!(pe)
+```
 
 ---
 
 ## Kernel `HookContext` & `PortDirectory` Wiring
 
-`SimCore.jl` provides the kernel execution context and port-topology directory shared with higher-level runtimes and user scripts:
+`with_hook_context(f, ctx)` binds `ctx` to Julia task-local storage so nested helper functions resolve `current_ctx()` safely across concurrent tasks, while buffering mutations into `ctx.commands` (`HookCommand`):
 
-- **`HookContext` & TLS Scoping:** `with_hook_context(f, ctx)` binds the active `HookContext` onto Julia's task-local storage so `current_ctx()` resolves safely without global mutable state across concurrent tasks.
-- **`PortDirectory` & `EntityHandle`:** Compact `isbits` `EntityHandle(id, kind)` handles plus directed port descriptors (`PortDescriptor`, `PortWireLink`) registered via `register_entity_handle!`, `register_port!`, and `register_port_wire!`.
-- **Buffered `HookCommand` Queue:** Structural mutations emitted during callbacks are captured in `ctx.commands` (`HookOpCode`) for atomic application after callback return.
+```@example sc_arch
+w = SimWorld()
+add_zone!(w, 1)
+add_zone!(w, 2)
+h1 = EntityHandle(Int32(1), UInt8(1))
+h2 = EntityHandle(Int32(2), UInt8(1))
+register_port!(w, h1, :out_1, :out)
+register_port!(w, h2, :in_1,  :in)
+register_port_wire!(w, h1, :out_1, h2, :in_1; weight = 1.0)
+
+ctx_h = HookContext(w, UInt64(1), 1, "station_1", 5.0)
+n_cmds = with_hook_context(ctx_h) do c
+    @assert current_ctx() === c
+    push!(c.commands, HookCommand(SimCore.OP_ROUTE_TO_ZONE; target_id = 2))
+    length(c.commands)
+end
+println("Buffered commands emitted inside hook scope: ", n_cmds)
+```

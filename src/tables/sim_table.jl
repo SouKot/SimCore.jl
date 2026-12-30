@@ -298,6 +298,12 @@ Base.size(tab::SimTable, dim::Int) = dim == 1 ? nrows(tab) : (dim == 2 ? ncols(t
 Base.length(tab::SimTable) = nrows(tab)
 Base.isempty(tab::SimTable) = nrows(tab) == 0
 
+"""
+    rebuild_key_index!(tab::SimTable) -> SimTable
+
+Rebuild the `O(1)` primary-key lookup dictionary (`tab.key_index`) after bulk mutations
+or when assigning `tab.primary_key`.
+"""
 function rebuild_key_index!(tab::SimTable)
     empty!(tab.key_index)
     pk = tab.primary_key

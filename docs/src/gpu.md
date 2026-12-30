@@ -1,4 +1,4 @@
-# Hardware Acceleration & GPU Scope
+# [Hardware Acceleration & GPU Scope](@id GPU-Acceleration)
 
 ## Architectural Scope Boundaries
 

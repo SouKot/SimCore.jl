@@ -1,20 +1,32 @@
-# Hardware Assessment & Execution Planner
+# [Hardware Assessment & Execution Planner](@id Hardware-Planner)
 
 ## Overview
 
-`SimCore.jl` provides an upfront hardware-assessment and capability-safe execution arbitrator (`hardware_planner.jl`) that inspects host CPU/GPU resources and workload characteristics before constructing solver threads or worker pools:
+`SimCore.jl` provides an upfront hardware-assessment and capability-safe execution arbitrator (`hardware_planner.jl`) that inspects host CPU/GPU resources and workload characteristics before launching solver threads or worker pools:
 
-- **OS Capacity Probing:** `AbstractHardwareProber` (`LinuxProcProber`, `WindowsHardwareProber`, `MacOSHardwareProber`, `FallbackHardwareProber`, `MockHardwareProber`) reads live core counts, cache topology (`detect_cpu_cache_hierarchy`), free host RAM (`probe_unused_capacity!`), and STREAM-style CPU memory bandwidth (`calibrate_cpu_roofline`) via `probe_hardware`.
-  - `WindowsHardwareProber` queries `GetSystemTimes`, `GetProcessTimes`, and `Sys.*_memory()` via zero-allocation buffers.
-  - `MacOSHardwareProber` queries `getloadavg` and `Sys.*_memory()`.
-- **Capability & Policy Guardrails:** `EngineCapabilities` and `backend_supports_workload` / `unsupported_capabilities` prevent incompatible solver/precision combinations (e.g. unsupported arrival processes or missing shared libraries). `ExecutionOverrides` also supports explicit `allow_gpu::Bool` and `max_cpu_threads::Int` caps so license or SKU policies constrain hardware selection cleanly.
-- **Thread & Memory Arbitration:** `arbitrate_execution_plan(hw, wl; overrides=ExecutionOverrides())` computes `ExecutionPlan` thread counts across coupled workloads (discrete-event worker budgets, CPU fluid threads via `select_optimal_cpu_fluid_threads`, and memory footprints via `estimate_des_ram_bytes`, `estimate_abm_memory_bytes`, `estimate_fluid_memory_bytes`).
+- **Cross-Platform OS Probing:** [`LinuxProcProber`](@ref), [`WindowsHardwareProber`](@ref), [`MacOSHardwareProber`](@ref), [`FallbackHardwareProber`](@ref), and [`MockHardwareProber`](@ref) inspect live core availability, cache topology, and free host RAM via [`probe_hardware`](@ref) and [`probe_unused_capacity!`](@ref).
+- **Capability & Policy Guardrails:** [`EngineCapabilities`](@ref) and [`backend_supports_workload`](@ref) guard against unsupported feature combinations, while [`ExecutionOverrides`](@ref) enforces explicit `allow_gpu` and `max_cpu_threads` caps.
+- **Multi-Paradigm Thread Arbitration:** [`arbitrate_execution_plan`](@ref) computes optimal [`ExecutionPlan`](@ref) thread budgets across DES, ABM crowd, and 3D fluid solvers.
 
-```julia
+```@example sc_hw
 using SimCore
 
 hw = probe_hardware()
-wl = WorkloadProfile(n_des_zones = 24, n_crowd_agents = 5_000, n_fluid_cells = 128^3)
-plan = arbitrate_execution_plan(hw, wl; overrides = ExecutionOverrides(allow_gpu = false, max_cpu_threads = 8))
-summary = execution_plan_to_dict(plan)
+wl = WorkloadProfile(
+    n_des_zones       = 24,
+    n_submodels       = 4,
+    n_abm_agents      = 5_000,
+    n_fluid_3d_voxels = 64^3,
+    n_replications    = 10,
+)
+plan = arbitrate_execution_plan(hw, wl,
+    ExecutionOverrides(allow_gpu = false, max_cpu_threads = 4))
+d = execution_plan_to_dict(plan, hw, wl)
+
+println("Host physical cores: ", hw.cpu_physical_cores)
+println("DES backend:   ", d["des_backend"], " (threads = ", plan.des_threads, ")")
+println("ABM backend:   ", d["abm_backend"], " (threads = ", plan.abm_threads, ")")
+println("Fluid backend: ", d["fluid_backend"], " (threads = ", plan.fluid_threads, ")")
 ```
+
+See `examples/08_replications_and_hardware_planner.jl` for a full runnable example.

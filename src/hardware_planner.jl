@@ -848,6 +848,12 @@ function _refresh_linux_limits!(p::LinuxProcProber, now_ns::UInt64)
     return nothing
 end
 
+"""
+    probe_unused_capacity!(prober::AbstractHardwareProber; kwargs...) -> OSCapacitySample
+
+Sample live OS CPU utilization, cgroup/quota limits, and optional free RAM via `prober`
+to estimate immediately available physical cores for [`arbitrate_execution_plan`](@ref).
+"""
 function probe_unused_capacity!(
     p::LinuxProcProber;
     physical_cores::Int = detect_physical_cores(),

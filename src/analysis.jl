@@ -9,9 +9,8 @@ Provides three output analysis functions:
 | `batch_means_ci`    | CI from a single long run (needs record_samples) |
 | `replicate`         | CI across independent replications (sequential)  |
 
-No external dependencies. All CI calculations use the t-distribution
-approximation `t ≈ 1.96 + 0.3 / sqrt(df)` which is accurate to < 1%
-for df ≥ 10.
+No external dependencies. All confidence intervals use the exact zero-allocation
+Student-t quantile solver `_t_critical(df, α/2)` in `student_t.jl`.
 
 Design ref: Sprint 4I · Tasks 14-16
 """
@@ -183,8 +182,7 @@ println("ρ  = \$(result.utilization.mean)")
 ```
 
 ## Thread-parallel version
-For the parallel version across Julia threads, see `replicate_parallel`
-in Sprint 4I Task 23 (to be implemented).
+For multi-threaded execution across Julia worker threads, see [`replicate_parallel`](@ref).
 """
 function replicate(run_fn::Function, n_reps::Int; seed_offset::Int = 0)
     n_reps >= 2 || throw(ArgumentError("replicate: need at least 2 replications (got $n_reps)"))

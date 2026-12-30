@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.4.1] - 2026-12-30
+
+### Added
+- **Four New Standalone Examples (`examples/05..08`):** Added self-verifying scripts covering repeating shift calendars & SEMI E10 7-state residency (`05_shifts_and_7state_residency.jl`), PLC control networks (`06_control_network_interlocks.jl`), CSV `SimTable` & `Tables.jl` interop (`07_simtable_and_tables_interop.jl`), and `batch_means_ci` / `replicate_parallel` / `HardwarePlanner` arbitration (`08_replications_and_hardware_planner.jl`), plus an automated CI `examples` verification suite (`test/test_examples.jl`).
+- **Live Executable Documentation & Kernel Comparison (`docs/`, `README.md`):** Reorganized the Documenter manual with a 5-minute Quickstart, a "Why `SimCore.jl`?" kernel comparison, a "How Do I…?" method-to-example lookup table, an Examples Gallery, and strict live `@example` execution across all guides (`checkdocs = :exports`, zero suppressed warnings).
+
+### Fixed
+- **100% Export Docstring Coverage:** Documented all previously undocumented exported symbols across `SimCore.jl` (`237` exports, `0` missing) and aligned `docs/src/api.md`.
+
 ## [v0.4.0] - 2026-12-23
 
 ### Added

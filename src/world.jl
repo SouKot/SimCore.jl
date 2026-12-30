@@ -24,6 +24,12 @@ struct EntityHandle
     kind :: UInt8
 end
 
+"""
+    INVALID_HANDLE
+
+Sentinel [`EntityHandle`](@ref) representing a null or unassigned entity reference
+(`isvalid(INVALID_HANDLE) == false`).
+"""
 const INVALID_HANDLE = EntityHandle(Int32(0), UInt8(0))
 Base.isvalid(h::EntityHandle) = h.id != Int32(0) && h.kind != UInt8(0)
 
@@ -47,10 +53,21 @@ end
 EntityKinematics(zone_id::Int, path_length::Float64, speed::Float64, t::Float64; exit_event_id::UInt64=UInt64(0)) =
     EntityKinematics(zone_id, max(0.001, path_length), 0.0, speed, speed, t, exit_event_id, false, (0.0, 0.0, 0.0))
 
+"""
+    kinematics_distance(k::EntityKinematics, t::Float64) -> Float64
+
+Evaluate an entity's distance `[m]` along its conveyor or spatial path at time `t`,
+clamped to `[0.0, k.path_length]`.
+"""
 @inline function kinematics_distance(k::EntityKinematics, t::Float64)::Float64
     return clamp(k.base_distance + max(0.0, t - k.last_update_time) * k.current_speed, 0.0, max(0.001, k.path_length))
 end
 
+"""
+    kinematics_progress(k::EntityKinematics, t::Float64) -> Float64
+
+Evaluate an entity's normalized fractional progress (`0.0..1.0`) along its path at time `t`.
+"""
 @inline function kinematics_progress(k::EntityKinematics, t::Float64)::Float64
     return clamp(kinematics_distance(k, t) / max(0.001, k.path_length), 0.0, 1.0)
 end
@@ -375,6 +392,12 @@ function Base.get!(t::DirectEntityTable{V}, uid::UInt64, default) where {V}
     return val
 end
 
+"""
+    record_first_entry_time!(t::DirectEntityTable{Float64}, uid::UInt64, time_val::Float64) -> Bool
+
+Insert `uid => time_val` only if `uid` has not already been recorded in `t` (preserving
+initial system entry timestamps for exact sojourn time calculation). Returns `true` if inserted.
+"""
 @inline function record_first_entry_time!(t::DirectEntityTable{Float64}, uid::UInt64, time_val::Float64)::Bool
     if uid != UInt64(0)
         slot = _entity_slot_index(uid)
@@ -1445,6 +1468,11 @@ function _get_cached_zone_attr(z::ZoneState, skey::String, default)
     return default
 end
 
+"""
+    get_zone_attribute(world::SimWorld, zone_id::Int, key, default=nothing)
+
+Look up custom metadata attribute `key` on `zone_id`, returning `default` if unset.
+"""
 function get_zone_attribute(world::SimWorld, zone_id::Int, key::Union{String, Symbol}, default=nothing)
     skey = string(key)
     bag = get(world.zone_attributes, zone_id, nothing)
@@ -1456,6 +1484,11 @@ function get_zone_attribute(world::SimWorld, zone_id::Int, key::Union{String, Sy
     return default
 end
 
+"""
+    set_zone_attribute!(world::SimWorld, zone_id::Int, key, value)
+
+Set custom metadata attribute `key => value` on `zone_id` and sync cached runtime flags.
+"""
 function set_zone_attribute!(world::SimWorld, zone_id::Int, key::Union{String, Symbol}, value)
     skey = string(key)
     bag = get_zone_attributes(world, zone_id; create=true)

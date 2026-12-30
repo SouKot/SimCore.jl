@@ -438,6 +438,13 @@ const _EVENT_SYM_VEC  = Symbol[
 ]
 const _EVENT_SYM_MAP  = Dict{Symbol, UInt32}(s => UInt32(i) for (i, s) in enumerate(_EVENT_SYM_VEC))
 
+"""
+    intern_event_symbol(s::Symbol) -> UInt32
+
+Map an event symbol (such as `:ShiftChange` or `:Repair`) to a compact `UInt32` ID
+for zero-allocation storage inside [`PackedEvent`](@ref). Built-in symbols `1..16`
+resolve without locking.
+"""
 @inline function intern_event_symbol(s::Symbol)::UInt32
     s === :Repair                && return UInt32(1)
     s === :DetectorTrip          && return UInt32(2)
@@ -463,6 +470,12 @@ const _EVENT_SYM_MAP  = Dict{Symbol, UInt32}(s => UInt32(i) for (i, s) in enumer
     end
 end
 
+"""
+    event_symbol(id::UInt32) -> Symbol
+
+Resolve an interned `UInt32` event symbol ID produced by [`intern_event_symbol`](@ref)
+back to its original `Symbol`.
+"""
 @inline function event_symbol(id::UInt32)::Symbol
     (id >= UInt32(1) && id <= UInt32(16)) && return @inbounds _EVENT_SYM_VEC[Int(id)]
     return lock(_EVENT_SYM_LOCK) do
@@ -555,6 +568,12 @@ struct PackedEvent
     aux_float    :: Float64
 end
 
+"""
+    pack_event([ctx::EventContext], ev::SimEvent) -> PackedEvent
+
+Serialize a concrete [`SimEvent`](@ref) into a 48-byte `isbitstype` [`PackedEvent`](@ref)
+for zero-allocation scheduling in the Future Event List.
+"""
 function pack_event end
 
 @inline pack_event(::NullEvent)::PackedEvent = PackedEvent(
@@ -667,6 +686,11 @@ end
 end
 @inline pack_event(ev::CustomUserEvent) = pack_event(_DEFAULT_EVENT_CTX, ev)
 
+"""
+    unpack_event([ctx::EventContext], pe::PackedEvent) -> SimEvent
+
+Reconstruct the typed [`SimEvent`](@ref) represented by a [`PackedEvent`](@ref).
+"""
 @inline function unpack_event(ctx::EventContext, pe::PackedEvent)::SimEvent
     k = pe.kind
     k === EV_ENTITY_ARRIVAL && return EntityArrival(pe.entity_id, Int(pe.zone_id), pe.time, Int(pe.priority), (pe.flags & 0x01) != 0x00, pe.reserved)

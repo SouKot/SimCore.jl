@@ -9,6 +9,13 @@
 
 # ── Hook Command Opcodes ──────────────────────────────────────────────────────
 
+"""
+    HookOpCode
+
+Enum of command opcodes emitted by user hooks and [`ControlNetwork`](@ref) actuators
+via [`HookCommand`](@ref) (routing, service overrides, conveyor control, gate latching,
+crowd evacuation, fire suppression, and viewport signals).
+"""
 @enum HookOpCode::UInt8 begin
     OP_NONE               = 0
     OP_ROUTE_TO_ZONE      = 1
@@ -75,6 +82,13 @@ end
 
 # ── Hook Command Struct (colocated with HookOpCode so SimWorld is concretely typed) ──
 
+"""
+    HookCommand(op::HookOpCode; target_id=0, int_arg=0, float_arg=0.0, float_arg2=0.0,
+                sym_arg=:none, str_arg="", any_arg=nothing)
+
+Typed deferred command emitted by a hook or [`ControlNetwork`](@ref) actuator and applied
+by the simulation engine after handler evaluation.
+"""
 struct HookCommand
     op        :: HookOpCode
     target_id :: Int64
@@ -357,6 +371,12 @@ function ControlNetwork(nodes::AbstractVector{<:AbstractControlNode} = AbstractC
     )
 end
 
+"""
+    rebuild_control_topology!(net::ControlNetwork) -> ControlNetwork
+
+Topologically sort all nodes in `net` so downstream logic, delay, and deadband blocks
+evaluate strictly after their upstream inputs.
+"""
 function rebuild_control_topology!(net::ControlNetwork)
     sorted, idx = _toposort_nodes(net.nodes)
     net.nodes = sorted
@@ -364,11 +384,23 @@ function rebuild_control_topology!(net::ControlNetwork)
     return net
 end
 
+"""
+    add_control_node!(net::ControlNetwork, node::AbstractControlNode) -> ControlNetwork
+
+Register a new control node (`LogicControlNode`, `TimeDelayNode`, or `DeadbandNode`) on
+`net` and rebuild its topological evaluation order.
+"""
 function add_control_node!(net::ControlNetwork, node::AbstractControlNode)
     push!(net.nodes, node)
     return rebuild_control_topology!(net)
 end
 
+"""
+    add_actuator_binding!(net::ControlNetwork, binding::ActuatorBinding) -> ControlNetwork
+
+Attach an [`ActuatorBinding`](@ref) that fires a [`HookCommand`](@ref) or [`FluidCommand`](@ref)
+when its watched control node transitions state.
+"""
 function add_actuator_binding!(net::ControlNetwork, binding::ActuatorBinding)
     push!(net.bindings, binding)
     push!(net.fired_bindings, false)

@@ -1,50 +1,56 @@
-# Manufacturing & Shift Primitives (`v0.4.0`)
+# [Manufacturing & Shift Primitives](@id Manufacturing-and-Shifts)
 
 ## 7-State Station Residency & Bottleneck Accounting
 
-`SimCore.jl` provides mutually-exclusive station residency accounting (`ZoneStateResidency`, attached to `SimStats.residency`) aligned with SEMI E10 state decomposition and Roser-Nakano-Tanaka active-period bottleneck detection:
+`SimCore.jl` provides mutually-exclusive station residency accounting ([`ZoneStateResidency`](@ref), attached to `SimStats.residency`) aligned with SEMI E10 state decomposition and Roser-Nakano-Tanaka active-period bottleneck detection:
 
-- **`StationState` enum**:
-  - `STATE_OFF_SHIFT` — station closed by its bound shift calendar
-  - `STATE_FAILED` — unscheduled breakdown / active repair
-  - `STATE_PAUSED` — manual or control-network pause
-  - `STATE_BLOCKED` — outlet / downstream buffer full
-  - `STATE_SETUP` — sequence-dependent or family changeover
-  - `STATE_WORKING` — productive value-add processing
-  - `STATE_WAITING_RESOURCE` — waiting on an external labor/tool pool
-  - `STATE_STARVED` — idle waiting for upstream work
-- **`InterruptionPolicy` enum**:
-  - `INTERRUPT_FINISH_CURRENT`, `INTERRUPT_PREEMPT_RESUME`, `INTERRUPT_PREEMPT_RESTART`, `INTERRUPT_PREEMPT_SCRAP`
+- **`StationState` enum**: `STATE_OFF_SHIFT`, `STATE_FAILED`, `STATE_PAUSED`, `STATE_BLOCKED`, `STATE_SETUP`, `STATE_WORKING`, `STATE_WAITING_RESOURCE`, `STATE_STARVED`
+- **`InterruptionPolicy` enum**: `INTERRUPT_FINISH_CURRENT`, `INTERRUPT_PREEMPT_RESUME`, `INTERRUPT_PREEMPT_RESTART`, `INTERRUPT_PREEMPT_SCRAP`
 
-Each residency update via `record_residency!` updates fractional state times, `active_time`, and `longest_active_streak` (longest uninterrupted active period across `STATE_WORKING`, `STATE_SETUP`, `STATE_FAILED`, and `STATE_WAITING_RESOURCE`). Helper summaries include:
+### Worked Example: Scheduled vs. Calendar Utilization
 
-- `state_percentages(r)` — NamedTuple of percentage breakdowns across all 8 states
-- `scheduled_utilization(r)` — `working_time / (elapsed_time - off_shift_time - paused_time)`
-- `calendar_utilization(r)` — `working_time / elapsed_time`
-- `reset_residency!(r, t = 0.0)` — reset residency accumulators cleanly at warmup completion or model reset
+Notice how `scheduled_utilization` excludes off-shift breaks (`Working / Scheduled Open Time`), whereas `calendar_utilization` divides by total wall horizon (`Working / Elapsed Time`):
 
----
+```@example sc_mfg
+using SimCore
 
-## Shift Calendars & Resource Pools
+res = ZoneStateResidency()
+# 3h Working, 0.5h Setup, 1h Off-Shift break, 0.5h Blocked, 1h Failed, 2h Starved (8h total)
+record_residency!(res, 10_800.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, STATE_WORKING,   10_800.0)
+record_residency!(res,  1_800.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, STATE_SETUP,     12_600.0)
+record_residency!(res,  3_600.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, STATE_OFF_SHIFT, 16_200.0)
+record_residency!(res,  1_800.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, STATE_BLOCKED,   18_000.0)
+record_residency!(res,  3_600.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, STATE_FAILED,    21_600.0)
+record_residency!(res,  7_200.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, STATE_STARVED,   28_800.0)
 
-`ShiftSchedule` models either repeating cyclic calendars (`cycle_length > 0`) or one-shot schedules (`cycle_length <= 0`) composed of `ShiftWindow(start_s, end_s; capacity_scale=1.0, kind=:work, label="")` intervals, plus optional `exceptions::Vector{ShiftWindow}` for holidays or planned maintenance windows.
-
-Calling `evaluate_shift_at(sched, t)` performs a zero-allocation lookup returning:
-```julia
-(active::Bool, scale::Float64, kind::Symbol, label::String, next_change_t::Float64)
+pcts = state_percentages(res)
+println("Working: ", pcts.working_pct, "% | Setup: ", pcts.setup_pct,
+        "% | Off-Shift: ", pcts.off_shift_pct, "% | Failed: ", pcts.failed_pct, "%")
+println("Calendar utilization:  ", round(100 * calendar_utilization(res); digits = 1), "%")
+println("Scheduled utilization: ", round(100 * scheduled_utilization(res); digits = 1), "%")
 ```
-so downstream engines can schedule sparse `ScheduledChange{:ShiftChange}` boundary events without fixed-step polling.
-
-`ResourcePool(name::Symbol, capacity::Integer)` provides lightweight shared capacity tracking on `SimWorld.resource_pools`.
 
 ---
 
-## Port-Indexed Arrivals & Material-Handling Events
+## Shift Calendars (`ShiftSchedule` & `evaluate_shift_at`)
 
-To support multi-infeed stations, setups, resource arbitration, racks, and transporters without heap allocations in hot discrete-event loops, `SimCore` extends `PackedEvent` (48-byte `isbitstype`) with:
+[`ShiftSchedule`](@ref) models repeating cyclic (`cycle_length > 0`) or one-shot calendars composed of [`ShiftWindow`](@ref) intervals plus optional `exceptions` for holidays or planned maintenance. Calling [`evaluate_shift_at`](@ref) returns `(active, scale, kind, label, next_change_t)` with zero heap allocations so simulation engines jump directly from shift boundary to shift boundary:
 
-- **`EntityArrival.port_idx::UInt16`**: 1-based arrival port index packed into `PackedEvent.reserved` (`0` = default intake).
-- **`SetupComplete(entity_id, station_id, time)`**: marks changeover completion prior to `ProcessComplete`.
-- **`ResourceGrantedEvent(pool_idx, unit_idx, request_id, zone_id, entity_id, phase, time)`**: signals granted labor/tool unit arrival.
-- **`RackReadyEvent(zone_id, entity_id, slot_idx, time)`**: signals putaway lift + minimum dwell completion in a storage rack.
-- **`TransporterArriveEvent(fleet_idx, vehicle_idx, event_subkind, node_idx, job_id, entity_id, time)`**: signals node step, load/unload completion, charging completion, or manual driver boarding/dismount.
+```@example sc_mfg
+wins = [
+    ShiftWindow(0.0,  4.0; capacity_scale = 1.0, kind = :work,  label = "Morning"),
+    ShiftWindow(4.0,  5.0; capacity_scale = 0.0, kind = :break, label = "Lunch"),
+    ShiftWindow(5.0,  8.0; capacity_scale = 0.5, kind = :work,  label = "Half-Staff"),
+]
+sched = ShiftSchedule(:day_8h, 8.0, wins; interruption_policy = INTERRUPT_PREEMPT_RESUME)
+
+let t = 0.0
+    while t < 8.0
+        active, scale, kind, label, next_t = evaluate_shift_at(sched, t)
+        println("  [$t, $next_t) -> $label (active=$active, scale=$scale, kind=:$kind)")
+        t = next_t
+    end
+end
+```
+
+See `examples/05_shifts_and_7state_residency.jl` for a full 24-hour multi-shift + planned maintenance exception script.

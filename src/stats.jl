@@ -48,6 +48,15 @@ All mutable fields — updated in the simulation hot path.
     STATE_STARVED          = 8
 end
 
+"""
+    InterruptionPolicy
+
+Enum controlling how an active job is handled when a failure or off-shift boundary interrupts a station:
+- `INTERRUPT_FINISH_CURRENT`: complete the active job before pausing/repairing.
+- `INTERRUPT_PREEMPT_RESUME`: suspend immediately and resume remaining service time later.
+- `INTERRUPT_PREEMPT_RESTART`: abort and restart service from scratch when available.
+- `INTERRUPT_PREEMPT_SCRAP`: abort and discard the interrupted item (`scrapped_count += 1`).
+"""
 @enum InterruptionPolicy::UInt8 begin
     INTERRUPT_FINISH_CURRENT  = 1
     INTERRUPT_PREEMPT_RESUME  = 2
@@ -85,6 +94,12 @@ ZoneStateResidency() = ZoneStateResidency(
     STATE_STARVED, NaN, 0.0, 0.0, 0.0, 0, 0,
 )
 
+"""
+    reset_residency!(r::ZoneStateResidency, t::Float64 = 0.0) -> ZoneStateResidency
+
+Zero all 8 state residency accumulators and active-streak counters on `r` (for example,
+at warm-up completion or model reset).
+"""
 @inline function reset_residency!(r::ZoneStateResidency, t::Float64 = 0.0)
     r.off_shift_time        = 0.0
     r.failed_time           = 0.0
@@ -109,6 +124,13 @@ end
            st === STATE_FAILED || st === STATE_WAITING_RESOURCE
 end
 
+"""
+    record_residency!(r::ZoneStateResidency, dt, f_off, f_fail, f_pause, f_block,
+                      f_setup, f_work, f_wres, f_starve, dom_state, t) -> ZoneStateResidency
+
+Accumulate fractional mutually-exclusive 8-state slot residency over `[t - dt, t]` and
+update Roser-Nakano-Tanaka uninterrupted active-period streaks.
+"""
 @inline function record_residency!(
     r::ZoneStateResidency,
     dt::Float64,
@@ -151,6 +173,13 @@ end
     return r
 end
 
+"""
+    state_percentages(r::ZoneStateResidency) -> NamedTuple
+
+Return percentage breakdowns (`0.0..100.0`) across all 8 residency buckets:
+`working_pct`, `setup_pct`, `starved_pct`, `blocked_pct`, `waiting_resource_pct`,
+`failed_pct`, `off_shift_pct`, and `paused_pct`.
+"""
 @inline function state_percentages(r::ZoneStateResidency)
     tot = r.elapsed_time
     if tot <= 0.0
@@ -178,11 +207,23 @@ end
     )
 end
 
+"""
+    scheduled_utilization(r::ZoneStateResidency) -> Float64
+
+Return productive working utilization over scheduled open time:
+`working_time / (elapsed_time - off_shift_time - paused_time)` clamped to `[0.0, 1.0]`.
+"""
 @inline function scheduled_utilization(r::ZoneStateResidency)::Float64
     sched = r.elapsed_time - r.off_shift_time - r.paused_time
     return sched > 0.0 ? clamp(r.working_time / sched, 0.0, 1.0) : 0.0
 end
 
+"""
+    calendar_utilization(r::ZoneStateResidency) -> Float64
+
+Return productive working utilization over total calendar time:
+`working_time / elapsed_time` clamped to `[0.0, 1.0]`.
+"""
 @inline function calendar_utilization(r::ZoneStateResidency)::Float64
     return r.elapsed_time > 0.0 ? clamp(r.working_time / r.elapsed_time, 0.0, 1.0) : 0.0
 end

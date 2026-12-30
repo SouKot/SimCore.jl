@@ -95,12 +95,24 @@ end
 # Active HookContext key stored per-Task for thread-safe zero-argument convenience calls inside hooks
 const _HOOK_CTX_TLS_KEY = :_hermes_active_hook_ctx
 
+"""
+    current_ctx() -> HookContext
+
+Retrieve the active task-local [`HookContext`](@ref) established by [`with_hook_context`](@ref).
+Throws an error if called outside an active hook scope.
+"""
 @inline function current_ctx()::HookContext
     c = get(task_local_storage(), _HOOK_CTX_TLS_KEY, nothing)
     c === nothing && error("Zero-argument hook helper called outside an active hook context; pass `ctx` explicitly.")
     return c::HookContext
 end
 
+"""
+    with_hook_context(f::Function, ctx::HookContext)
+
+Execute `f(ctx)` with `ctx` bound as the task-local [`current_ctx`](@ref), restoring any
+outer context on exit (nesting- and thread-safe).
+"""
 @inline function with_hook_context(f::Function, ctx::HookContext)
     tls = task_local_storage()
     prev = get(tls, _HOOK_CTX_TLS_KEY, nothing)

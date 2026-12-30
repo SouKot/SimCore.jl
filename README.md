@@ -11,6 +11,21 @@
 
 ---
 
+## Why `SimCore.jl`? (vs. Hand-Rolling a Simulation Kernel)
+
+Instead of stitching together `PriorityQueue`, ad-hoc `Float64` timestamps, manual warm-up cutoffs, and custom confidence-interval scripts, `SimCore.jl` provides a verified, zero-global-state simulation substrate out of the box:
+
+| Capability | `SimCore.jl` | Hand-Rolled / Ad-Hoc Stack |
+| :--- | :--- | :--- |
+| **Event Ordering & Allocation** | Picosecond 128-bit `EventKey` + 48-byte `isbitstype` `PackedEvent` (`0` ULP tie drift) | `Float64` keys & heap-allocated event structs |
+| **Thread-Safe Reproducibility** | Isolated `SimWorld` + per-zone `Xoshiro` RNGs + per-world `EventContext` | Global state or manual thread-local RNG plumbing |
+| **Textbook Output Analysis** | $O(1)$ Welford + $P^2$ quantiles, Riemann time-averages, `WelchDetector`, `check_littles_law`, `batch_means_ci`, `replicate_parallel` (exact 95% Student-$t$ CIs) | Separate statistics packages + custom Riemann integrals |
+| **Industrial Primitives** | `ShiftSchedule`, 7-state SEMI E10 `ZoneStateResidency`, PLC `ControlNetwork`, `Tables.jl` `SimTable`, OS `HardwarePlanner` | Build & test from scratch |
+
+Powered by `SimCore.jl`, [`SimDES.jl`](https://github.com/SouKot/SimDES.jl) achieves **`13.8M` serial / `29.8M` 8-thread PDES events/s** (`15×–107×` faster and `600×–3,500×` less heap than `ConcurrentSim.jl`, `DiscreteEvents.jl`, and `SimPy`).
+
+---
+
 ## Installation
 
 Install `SimCore` from the Julia package manager:
@@ -96,7 +111,7 @@ println("Dispatched $(typeof(cev.inner)) at simulated time t = $t")
 
 ## Examples
 
-Standalone scripts in [`examples/`](examples/) demonstrate core capabilities:
+Eight standalone, self-verifying scripts in [`examples/`](examples/) demonstrate every subsystem:
 
 | Script | Topic |
 | :--- | :--- |
@@ -104,10 +119,14 @@ Standalone scripts in [`examples/`](examples/) demonstrate core capabilities:
 | [`02_welch_warmup_detection.jl`](examples/02_welch_warmup_detection.jl) | Transient bias elimination via Welch's moving average. |
 | [`03_littles_law_audit.jl`](examples/03_littles_law_audit.jl) | Riemann time-average queue length vs. $\lambda_{\text{eff}} W$. |
 | [`04_gpu_acceleration_demo.jl`](examples/04_gpu_acceleration_demo.jl) | Parallel array reductions with `AcceleratedKernels.jl`. |
+| [`05_shifts_and_7state_residency.jl`](examples/05_shifts_and_7state_residency.jl) | Repeating shift calendars, holiday exceptions, and SEMI E10 7-state residency. |
+| [`06_control_network_interlocks.jl`](examples/06_control_network_interlocks.jl) | PLC control loop (`DeadbandNode` → `TimeDelayNode` → `LogicControlNode` → `ActuatorBinding`). |
+| [`07_simtable_and_tables_interop.jl`](examples/07_simtable_and_tables_interop.jl) | CSV parsing, typed `SimTable` columns, keyed lookup, and `Tables.jl` interop. |
+| [`08_replications_and_hardware_planner.jl`](examples/08_replications_and_hardware_planner.jl) | `batch_means_ci`, `replicate_parallel`, host probing, and execution arbitration. |
 
 ```bash
 julia --project=. examples/01_custom_event_loop.jl
-julia --project=. examples/03_littles_law_audit.jl
+julia --project=. examples/05_shifts_and_7state_residency.jl
 ```
 
 ---
@@ -131,7 +150,7 @@ julia --project=. examples/03_littles_law_audit.jl
 
 ## Development Status, AI Disclosure & License
 
-`SimCore.jl` is currently in pre-`v1.0` development (`v0.4.0`). Public APIs may evolve based on community feedback; issue reports and analytical audit contributions are welcome via [GitHub Issues](https://github.com/SouKot/SimCore.jl/issues).
+`SimCore.jl` is currently in pre-`v1.0` development (`v0.4.1`). Public APIs may evolve based on community feedback; issue reports and analytical audit contributions are welcome via [GitHub Issues](https://github.com/SouKot/SimCore.jl/issues).
 
 Portions of this codebase were developed with AI pair-programming assistance under human engineering review and formal test verification in [`test/runtests.jl`](test/runtests.jl).
 

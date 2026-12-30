@@ -10,7 +10,18 @@ Provides:
   that guarantees deterministic tie-breaking across both serial and multi-threaded PDES runs.
 """
 
+"""
+    PICOSECONDS_PER_SEC
+
+Number of integer picosecond ticks per simulated second (`1_000_000_000_000`).
+"""
 const PICOSECONDS_PER_SEC = Int64(1_000_000_000_000)
+
+"""
+    SEC_PER_PICOSECOND
+
+Duration of one integer picosecond tick in simulated seconds (`1.0e-12`).
+"""
 const SEC_PER_PICOSECOND  = 1.0e-12
 
 """

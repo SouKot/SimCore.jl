@@ -1,52 +1,54 @@
-# Warmup & Transient Detection
+# [Warmup & Transient Detection](@id Warmup-Detection)
 
 ## The Initialization Bias Problem
 
-Discrete-event simulations typically initialize in an empty and idle state ($L(0) = 0$). For steady-state analysis, observations collected during the transient phase bias estimators away from their true ergodic means.
+Discrete-event simulations typically start empty and idle ($L(0) = 0$). For steady-state performance estimation, observations collected during the initial transient ramp bias sample means away from their ergodic values.
 
-Discarding transient observations is standard practice. `SimCore.jl` provides both fixed-horizon warmup and automated online steady-state detection based on **Welch's Moving Average Procedure** (Welch 1983).
+`SimCore.jl` supports both fixed-departure warmup and online steady-state detection via **Welch's Moving Average Procedure** (Welch 1983).
 
 ---
 
-## Welch Detector (`WelchDetector`)
+## Online `WelchDetector`
 
-The `WelchDetector` computes a moving average of window size $w$ across streaming observations $y_i$. It monitors the relative change across successive windows:
+[`WelchDetector`](@ref) groups streaming observations into consecutive windows of length `window_size` and monitors the coefficient of variation across the last 3 completed window means. Once $\text{CV} < \text{threshold}$, [`warmup_complete`](@ref) flips to `true`:
 
-$$\bar{y}_k = \frac{1}{w} \sum_{j=(k-1)w+1}^{kw} y_j$$
+```@example sc_welch
+using SimCore, Random
 
-Steady state is flagged when the relative change across consecutive windows falls below threshold $\epsilon$:
+rng = Xoshiro(7)
+# Synthetic transient ramp converging from 0 -> 5.0
+obs = [5.0 * (1.0 - exp(-i / 60.0)) + 0.25 * randn(rng) for i in 1:600]
 
-$$\frac{|\bar{y}_k - \bar{y}_{k-1}|}{\max(|\bar{y}_{k-1}|, 10^{-6})} < \epsilon$$
-
-```julia
-using SimCore
-
-# Window size w = 100, threshold ε = 0.05 (5%), min observations = 500
-detector = WelchDetector(window_size = 100, threshold = 0.05, min_samples = 500)
-
-for (i, y) in enumerate(observations)
-    update!(detector, y)
-    if warmup_complete(detector)
-        println("Steady state reached at observation $i")
-        break
+detector = WelchDetector(window_size = 50, threshold = 0.05)
+cutoff = let c = 0
+    for (i, y) in enumerate(obs)
+        update!(detector, y)
+        if warmup_complete(detector)
+            c = i
+            break
+        end
     end
+    c
 end
+println("Steady state detected at observation i = ", cutoff,
+        " (steady-state mean ≈ ", round(sum(obs[cutoff:end]) / length(obs[cutoff:end]); digits = 2), ")")
 ```
 
 ---
 
-## Warmup Policies in Pipelines
+## Warmup Modes in `StatsPipeline`
 
-`StatsPipeline` supports three warmup modes via `WarmupPolicy`:
+[`WarmupPolicy`](@ref) supports three strategies via [`WarmupMode`](@ref):
 
-1. `WARMUP_NONE`: No warmup exclusion; all observations contribute to statistics immediately.
-2. `WARMUP_FIXED`: Discards the first `warmup_n` events or time units before accumulating statistics.
-3. `WARMUP_AUTO`: Evaluates online `WelchDetector` on queue length or sojourn times; streaming statistical accumulators begin once the detector signals steady state.
+1. **`WARMUP_NONE` / `WARMUP_IMMEDIATE`**: Record every observation from $t = 0$ (ideal for terminating shift simulations).
+2. **`WARMUP_FIXED`**: Discard the first `warmup_n` departures before feeding collectors.
+3. **`WARMUP_AUTO`**: Gate statistics automatically using an internal [`WelchDetector`](@ref).
 
-```julia
-# Discard initial 5,000 customers
-p_fixed = StatsPipeline(warmup = WARMUP_FIXED, warmup_n = 5_000)
-
-# Discard automatically using Welch detector
+```@example sc_welch
+p_none  = StatsPipeline(warmup = WARMUP_NONE)
+p_fixed = StatsPipeline(warmup = WARMUP_FIXED, warmup_n = 500)
 p_auto  = StatsPipeline(warmup = WARMUP_AUTO)
+println("Modes configured: ", p_none.warmup.mode, ", ", p_fixed.warmup.mode, ", ", p_auto.warmup.mode)
 ```
+
+See `examples/02_welch_warmup_detection.jl` for a full standalone demonstration.
