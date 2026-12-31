@@ -136,6 +136,14 @@ end
 
 # ── Core throttle ──────────────────────────────────────────────────────────────
 
+@inline function _atomic_load_flag(a::Threads.Atomic{Bool})::Bool
+    @static if VERSION >= v"1.13.0-DEV"
+        return @atomic :monotonic a.value
+    else
+        return a[]
+    end
+end
+
 """
     throttle!(clock, next_sim_time)
 
@@ -150,8 +158,8 @@ Behaviour:
 This function is the only place where wall-clock synchronisation happens.
 """
 @inline function throttle!(clock::SimClock, next_sim_time::Float64)
-    if !(@atomic :monotonic clock.paused.value) &&
-       !(@atomic :monotonic clock._step_once.value) &&
+    if !_atomic_load_flag(clock.paused) &&
+       !_atomic_load_flag(clock._step_once) &&
        isinf(clock.speed_factor)
         clock.sim_time = next_sim_time
         return nothing

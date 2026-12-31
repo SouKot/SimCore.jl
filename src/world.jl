@@ -964,6 +964,18 @@ end
 
 # ── Entity ID & Per-Zone RNG / Sequence Management ────────────────────────────
 
+@inline function _atomic_inc_unshared!(a::Threads.Atomic{UInt64})::UInt64
+    @static if VERSION >= v"1.13.0-DEV"
+        v = (@atomic :monotonic a.value) + UInt64(1)
+        @atomic :monotonic a.value = v
+        return v
+    else
+        v = a.value + UInt64(1)
+        a.value = v
+        return v
+    end
+end
+
 """
     new_entity_id!(world, zone_id = 0) -> UInt64
 
@@ -987,9 +999,7 @@ to thread scheduling across SubModels.
         return ((UInt64(zone_id & 0x03FF)) << 20) | (seq & UInt64(0x000FFFFF))
     end
     if !world._shared_entity_ids
-        v = (@atomic :monotonic world._next_entity_id.value) + UInt64(1)
-        @atomic :monotonic world._next_entity_id.value = v
-        return v
+        return _atomic_inc_unshared!(world._next_entity_id)
     end
     return Threads.atomic_add!(world._next_entity_id, UInt64(1)) + UInt64(1)
 end
