@@ -119,6 +119,9 @@ mutable struct ZoneState
     routing_kind            :: UInt8
     fixed_route_to          :: Int
     cached_config           :: Any
+    config_capacity         :: Int
+    is_simple_station       :: Bool
+    fast_ready              :: Bool
     pending_arrivals        :: Set{UInt64}
     parked                  :: Vector{UInt64}
     feeder_wait             :: Vector{EntityArrival}
@@ -148,7 +151,7 @@ ZoneState(ql::Int, bs::Int, cap::Int, ns::Int, let_t::Float64, q::Vector{UInt64}
         ql, bs, cap, ns, let_t, q,
         false, :free_flow, :standard, :slot_order, 5.0, 1.5, 0.5, 0.0, 1.0,
         false, false, -1.0, -1.0, false,
-        0x00, 0.0, 0, 0x00, 0.0, 0x00, 0, nothing,
+        0x00, 0.0, 0, 0x00, 0.0, 0x00, 0, nothing, cap, false, false,
         Set{UInt64}(), UInt64[], EntityArrival[],
         Dict{Int, Float64}(), 0, 0.0, Int64(0),
         Tuple{UInt64, EntityKinematics, Float64}[],
@@ -767,6 +770,10 @@ mutable struct SimWorld
     # SC1.1 + SC1.2: Scoped event context & modular domain extensions
     event_ctx                  :: EventContext
     extensions                 :: Dict{DataType, AbstractWorldExtension}
+    # Hot-path runtime caches (internal)
+    _configs_synced_ref        :: Any
+    _shared_entity_ids         :: Bool
+    _fast_loop_ready           :: Bool
 end
 
 """
@@ -839,6 +846,9 @@ function SimWorld(; seed::Integer = 42, use_zone_rngs::Bool = false, use_partiti
         Dict{Symbol, Vector{Tuple{Float64, Any}}}(),
         EventContext(),
         Dict{DataType, AbstractWorldExtension}(),
+        nothing,
+        false,
+        false,
     )
 end
 
@@ -976,6 +986,11 @@ to thread scheduling across SubModels.
         @inbounds world.zone_entity_seqs_vec[zone_id] = seq
         return ((UInt64(zone_id & 0x03FF)) << 20) | (seq & UInt64(0x000FFFFF))
     end
+    if !world._shared_entity_ids
+        v = (@atomic :monotonic world._next_entity_id.value) + UInt64(1)
+        @atomic :monotonic world._next_entity_id.value = v
+        return v
+    end
     return Threads.atomic_add!(world._next_entity_id, UInt64(1)) + UInt64(1)
 end
 
@@ -1086,7 +1101,7 @@ end
 
 Add a DES agent (customer/package/patient) to the world.
 """
-function add_des_agent!(world::SimWorld, id::UInt64, agent::DESAgent)
+@inline function add_des_agent!(world::SimWorld, id::UInt64, agent::DESAgent)
     world.des_agents[id] = agent
     return world
 end
@@ -1143,7 +1158,7 @@ Use this on the simulation hot path — it touches only the `des_agents` dict
 (25.8ns), unlike `remove_entity!` which deletes from all four entity dicts
 (103.8ns, 78ns wasted on empty crowd/fluid/obstacle dicts).
 """
-function remove_des_agent!(world::SimWorld, id::UInt64)
+@inline function remove_des_agent!(world::SimWorld, id::UInt64)
     delete!(world.des_agents, id)
     !isempty(world.entity_attributes)      && delete!(world.entity_attributes, id)
     !isempty(world.entity_visuals)         && delete!(world.entity_visuals, id)

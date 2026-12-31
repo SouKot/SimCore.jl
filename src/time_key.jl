@@ -35,7 +35,7 @@ Non-finite values (`Inf`, `-Inf`) map to `typemax(Int64)` / `typemin(Int64)`.
     isnan(tf) && return typemax(Int64)
     tf >= 9.0e6  && return typemax(Int64)   # > ~104 days in ps; clamp safely before Int64 overflow
     tf <= -9.0e6 && return typemin(Int64)
-    return round(Int64, tf * 1.0e12)
+    return unsafe_trunc(Int64, round(tf * 1.0e12))
 end
 
 """

@@ -149,7 +149,17 @@ Behaviour:
 
 This function is the only place where wall-clock synchronisation happens.
 """
-function throttle!(clock::SimClock, next_sim_time::Float64)
+@inline function throttle!(clock::SimClock, next_sim_time::Float64)
+    if !(@atomic :monotonic clock.paused.value) &&
+       !(@atomic :monotonic clock._step_once.value) &&
+       isinf(clock.speed_factor)
+        clock.sim_time = next_sim_time
+        return nothing
+    end
+    return _throttle_slow!(clock, next_sim_time)
+end
+
+@noinline function _throttle_slow!(clock::SimClock, next_sim_time::Float64)
     # ── Pause loop: block until unpaused or step_once triggered
     while clock.paused[]
         sleep(0.010)   # 10ms polling interval — low CPU overhead
@@ -165,7 +175,7 @@ function throttle!(clock::SimClock, next_sim_time::Float64)
     clock.sim_time = next_sim_time
 
     # ── Fastest mode: no wall-clock synchronisation needed
-    isinf(clock.speed_factor) && return
+    isinf(clock.speed_factor) && return nothing
 
     # ── Throttled mode: sleep if we are ahead of schedule
     now_t         = time()
@@ -178,7 +188,7 @@ function throttle!(clock::SimClock, next_sim_time::Float64)
         clock.wall_origin = now_t - (next_sim_time / clock.speed_factor)
     end
 
-    return
+    return nothing
 end
 
 """

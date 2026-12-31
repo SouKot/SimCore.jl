@@ -174,6 +174,42 @@ update Roser-Nakano-Tanaka uninterrupted active-period streaks.
 end
 
 """
+    record_simple_residency!(r::ZoneStateResidency, dt, f_work, f_starve, t, qlen) -> ZoneStateResidency
+
+Fast-path specialization of [`record_residency!`](@ref) when only working and starved
+slots are non-zero (`off_shift = failed = paused = blocked = setup = waiting_resource = 0`).
+Produces bit-exact identical state accumulators and active-period streaks with minimal work.
+"""
+@inline function record_simple_residency!(
+    r::ZoneStateResidency,
+    dt::Float64,
+    f_work::Float64,
+    f_starve::Float64,
+    t::Float64,
+    qlen::Int,
+)
+    r.elapsed_time += dt
+    qlen > r.max_queue_len && (r.max_queue_len = qlen)
+    if f_work > 0.0
+        wdt = f_work == 1.0 ? dt : (f_work * dt)
+        r.working_time += wdt
+        f_starve > 0.0 && (r.starved_time += f_starve * dt)
+        r.active_time += wdt
+        if isnan(r.active_streak_start)
+            r.active_streak_start = t - dt
+        end
+        streak = t - r.active_streak_start
+        streak > r.longest_active_streak && (r.longest_active_streak = streak)
+        r.last_state = STATE_WORKING
+    else
+        r.starved_time += f_starve == 1.0 ? dt : (f_starve * dt)
+        r.active_streak_start = NaN
+        r.last_state = STATE_STARVED
+    end
+    return r
+end
+
+"""
     state_percentages(r::ZoneStateResidency) -> NamedTuple
 
 Return percentage breakdowns (`0.0..100.0`) across all 8 residency buckets:
@@ -246,18 +282,21 @@ mutable struct SimStats
     recent_service_samples :: Vector{Float64}
     recent_wait_samples    :: Vector{Float64}
     recent_sample_cursor   :: Int
+    recent_sample_limit    :: Int
     residency              :: ZoneStateResidency
 end
 
 """
-    SimStats() -> SimStats
+    SimStats(; recent_sample_limit::Int = 0) -> SimStats
 
 Create a fresh statistics accumulator (all zeros, warmup incomplete).
+Set `recent_sample_limit > 0` (e.g. `20_000`) to enable per-departure circular buffers
+in `recent_service_samples` and `recent_wait_samples` for live histogram telemetry.
 """
-SimStats() = SimStats(0, 0, 0, 0,
+SimStats(; recent_sample_limit::Int = 0) = SimStats(0, 0, 0, 0,
                       0.0, 0, 0.0, 0, 0.0, 0,
                       0.0, 0.0, 0.0, false,
-                      Float64[], Float64[], 0,
+                      Float64[], Float64[], 0, max(0, recent_sample_limit),
                       ZoneStateResidency())
 
 SimStats(total_events::Int, total_arrivals::Int, total_departures::Int, blocked_count::Int,
@@ -267,7 +306,7 @@ SimStats(total_events::Int, total_arrivals::Int, total_departures::Int, blocked_
     SimStats(total_events, total_arrivals, total_departures, blocked_count,
              queue_length_sum, queue_length_samples, wait_time_sum, wait_time_samples,
              sojourn_time_sum, sojourn_time_samples, busy_time, uptime, elapsed_sim_time, warmup_complete,
-             Float64[], Float64[], 0, ZoneStateResidency())
+             Float64[], Float64[], 0, 0, ZoneStateResidency())
 
 SimStats(total_events::Int, total_arrivals::Int, total_departures::Int, blocked_count::Int,
          queue_length_sum::Float64, queue_length_samples::Int, wait_time_sum::Float64, wait_time_samples::Int,
@@ -277,7 +316,7 @@ SimStats(total_events::Int, total_arrivals::Int, total_departures::Int, blocked_
     SimStats(total_events, total_arrivals, total_departures, blocked_count,
              queue_length_sum, queue_length_samples, wait_time_sum, wait_time_samples,
              sojourn_time_sum, sojourn_time_samples, busy_time, uptime, elapsed_sim_time, warmup_complete,
-             recent_service_samples, recent_wait_samples, 0, ZoneStateResidency())
+             recent_service_samples, recent_wait_samples, 0, 20_000, ZoneStateResidency())
 
 """
     reset_stats!(stats)
@@ -313,7 +352,7 @@ end
 
 Increment arrival count. Call when an entity enters the system.
 """
-function record_arrival!(stats::SimStats)
+@inline function record_arrival!(stats::SimStats)
     stats.total_events   += 1
     stats.total_arrivals += 1
     return stats
@@ -325,24 +364,27 @@ end
 Record a departing entity's wait time (Wq) and sojourn time (W).
 Only records if warmup is complete.
 """
-function record_departure!(stats::SimStats, wait_time::Float64, sojourn_time::Float64)
+@inline function record_departure!(stats::SimStats, wait_time::Float64, sojourn_time::Float64)
     stats.total_events    += 1
     stats.total_departures += 1
-    srv_time = max(0.0, sojourn_time - wait_time)
-    if length(stats.recent_service_samples) < 20_000
-        push!(stats.recent_service_samples, srv_time)
-    else
-        idx = stats.recent_sample_cursor + 1
-        idx > 20_000 && (idx = 1)
-        stats.recent_sample_cursor = idx
-        @inbounds stats.recent_service_samples[idx] = srv_time
-    end
-    if length(stats.recent_wait_samples) < 20_000
-        push!(stats.recent_wait_samples, wait_time)
-    else
-        idx = stats.recent_sample_cursor
-        (idx < 1 || idx > 20_000) && (idx = 1)
-        @inbounds stats.recent_wait_samples[idx] = wait_time
+    lim = stats.recent_sample_limit
+    if lim > 0
+        srv_time = max(0.0, sojourn_time - wait_time)
+        if length(stats.recent_service_samples) < lim
+            push!(stats.recent_service_samples, srv_time)
+        else
+            idx = stats.recent_sample_cursor + 1
+            idx > lim && (idx = 1)
+            stats.recent_sample_cursor = idx
+            @inbounds stats.recent_service_samples[idx] = srv_time
+        end
+        if length(stats.recent_wait_samples) < lim
+            push!(stats.recent_wait_samples, wait_time)
+        else
+            idx = stats.recent_sample_cursor
+            (idx < 1 || idx > lim) && (idx = 1)
+            @inbounds stats.recent_wait_samples[idx] = wait_time
+        end
     end
     stats.warmup_complete || return stats
     stats.wait_time_sum        += wait_time
@@ -359,7 +401,7 @@ Record the current queue length `length` observed for a time interval `dt`.
 Uses the time-average formula: L̄ = (Σ L·Δt) / total_time.
 Only records if warmup is complete.
 """
-function record_queue_length!(stats::SimStats, length::Int, dt::Float64)
+@inline function record_queue_length!(stats::SimStats, length::Int, dt::Float64)
     stats.warmup_complete || return stats
     stats.queue_length_sum     += length * dt
     stats.queue_length_samples += 1
@@ -372,7 +414,7 @@ end
 
 Record a time interval `busy_dt` during which the server was busy.
 """
-function record_utilization!(stats::SimStats, busy_dt::Float64)
+@inline function record_utilization!(stats::SimStats, busy_dt::Float64)
     stats.warmup_complete || return stats
     stats.busy_time += busy_dt
     return stats
@@ -384,7 +426,7 @@ end
 Record time interval `dt` during which the resource was available (num_servers > 0).
 Used to compute machine availability: A = uptime / elapsed_sim_time.
 """
-function record_uptime!(stats::SimStats, dt::Float64)
+@inline function record_uptime!(stats::SimStats, dt::Float64)
     stats.warmup_complete || return stats
     stats.uptime += dt
     return stats
@@ -395,7 +437,7 @@ end
 
 Record one entity rejected due to finite buffer.
 """
-function record_blocked!(stats::SimStats)
+@inline function record_blocked!(stats::SimStats)
     stats.total_events   += 1
     stats.total_arrivals += 1   # blocked = arrival attempt that was rejected
     stats.blocked_count  += 1

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.4.2] - 2026-12-30
+
+### Changed
+- **Hot-Path Runtime & Memory Optimizations (`stats.jl`, `world.jl`, `time_key.jl`, `clock.jl`):**
+  - Made per-departure circular sample buffers (`recent_service_samples` / `recent_wait_samples`) opt-in via `SimStats(; recent_sample_limit = 0)` (eliminating multi-megabyte allocation churn and cache thrashing in headless simulations while preserving live histogram telemetry when enabled).
+  - Added specialized `record_simple_residency!` for standard working/starved stations (bit-exact with full 8-state `record_residency!`) and `@inline` annotations on hot statistics/agent mutators.
+  - Eliminated redundant overflow checks in `to_picoseconds`, avoided locked atomic overhead on unshared serial `SimWorld` entity ID generation, and added an inline fast path to `throttle!` for unpaused `Inf`-speed clocks.
+
 ## [v0.4.1] - 2026-12-30
 
 ### Added

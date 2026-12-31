@@ -27,7 +27,7 @@ Most simulation authors end up re-implementing fragile clocks, tie-breaking queu
 | **O(1) Streaming Output Analysis** | `StatsPipeline` (Welford + $P^2$ quantiles + Riemann time-weighted averages + `WelchDetector` + `check_littles_law` + `batch_means_ci` + `replicate_parallel` Student-$t$ CIs) | Stitch together 4+ separate libraries & hand-write time-weighted integrals |
 | **Industrial Kernel Primitives** | Built-in `ShiftSchedule`, 7-state SEMI E10 `ZoneStateResidency`, `ControlNetwork` (PLC deadbands/delays/gates), typed `Tables.jl` `SimTable`, & `HardwarePlanner` | Build and test every subsystem from scratch |
 
-For full head-to-head discrete-event benchmarks (`15×–107×` faster than `ConcurrentSim.jl`, `DiscreteEvents.jl`, and `SimPy`), see the [`SimDES.jl` Benchmarks & Ecosystem Comparison](https://SouKot.github.io/SimDES.jl/dev/benchmarks_and_comparison/).
+For full head-to-head discrete-event benchmarks (`20×–260×` faster than `ConcurrentSim.jl`, `DiscreteEvents.jl`, and `SimPy`, and `2.6×` faster than `Agents.jl` on multi-cell plants via PDES), see the [`SimDES.jl` Benchmarks & Ecosystem Comparison](https://SouKot.github.io/SimDES.jl/dev/benchmarks_and_comparison/).
 
 ---
 

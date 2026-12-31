@@ -22,7 +22,7 @@ Instead of stitching together `PriorityQueue`, ad-hoc `Float64` timestamps, manu
 | **Textbook Output Analysis** | $O(1)$ Welford + $P^2$ quantiles, Riemann time-averages, `WelchDetector`, `check_littles_law`, `batch_means_ci`, `replicate_parallel` (exact 95% Student-$t$ CIs) | Separate statistics packages + custom Riemann integrals |
 | **Industrial Primitives** | `ShiftSchedule`, 7-state SEMI E10 `ZoneStateResidency`, PLC `ControlNetwork`, `Tables.jl` `SimTable`, OS `HardwarePlanner` | Build & test from scratch |
 
-Powered by `SimCore.jl`, [`SimDES.jl`](https://github.com/SouKot/SimDES.jl) achieves **`13.8M` serial / `29.8M` 8-thread PDES events/s** (`15×–107×` faster and `600×–3,500×` less heap than `ConcurrentSim.jl`, `DiscreteEvents.jl`, and `SimPy`).
+Powered by `SimCore.jl`, [`SimDES.jl`](https://github.com/SouKot/SimDES.jl) achieves **`18.9M` serial / `72.4M` 8-thread PDES events/s** (`20×–260×` faster and `8,130×–47,200×` less heap than `ConcurrentSim.jl`, `DiscreteEvents.jl`, and `SimPy`, and `2.6×` faster than `Agents.jl` on multi-cell plants via PDES).
 
 ---
 
