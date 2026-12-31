@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.4.3] - 2026-12-30
+
+### Fixed
+- **Julia 1.10–1.12 `Threads.Atomic` Compatibility (`clock.jl`, `world.jl`):** Added version-guarded helpers (`_atomic_load_flag` and `_atomic_inc_unshared!`) so `SimClock` throttling and unshared serial `SimWorld` entity ID generation work cleanly across Julia 1.10, 1.11, 1.12, and 1.13+ without raising `ConcurrencyViolationError`.
+
 ## [v0.4.2] - 2026-12-30
 
 ### Changed
